@@ -308,7 +308,11 @@ def parse_watch_with_actions(argument: str) -> tuple[str, str, str | None, str |
 def handle_watch_command(line: str, transcript: Transcript, ui: MudUi) -> bool:
     if line != "//watch" and not line.startswith("//watch "):
         return False
-    argument = line[len("//watch"):].strip()
+    with ui.defer_render():
+        return _handle_watch_argument(line[len("//watch"):].strip(), transcript, ui)
+
+
+def _handle_watch_argument(argument: str, transcript: Transcript, ui: MudUi) -> bool:
     lowered = argument.lower()
     if not argument or lowered in {"list", "status", "?"}:
         confirm_local_command(transcript, ui, ui.describe_watches())

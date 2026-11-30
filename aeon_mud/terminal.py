@@ -6,7 +6,7 @@ import re
 import shutil
 import sys
 import threading
-from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,7 +31,10 @@ class WatchRule:
     email: bool = False
 
     def match(self, line: str) -> re.Match[str] | None:
-        plain = strip_ansi(str(line))
+        return self.match_plain(strip_ansi(str(line)))
+
+    def match_plain(self, plain: str) -> re.Match[str] | None:
+        """Match a logical line whose ANSI sequences were already stripped."""
         return self.regex.search(plain) if self.search else self.regex.match(plain)
 
     def matches(self, line: str) -> bool:
@@ -141,9 +144,12 @@ def make_watch_rule(
 
 
 def apply_watch_rules(line: str, rules: list[WatchRule]) -> str:
+    if not rules:
+        return line
+    plain = strip_ansi(str(line))
     for rule in reversed(rules):
         try:
-            matched = rule.matches(line)
+            matched = rule.match_plain(plain) is not None
         except Exception:
             continue
         if matched:
@@ -498,10 +504,36 @@ class MudUi:
         self.original_stdout_mode: int | None = None
         self._display_cache_width: int | None = None
         self._display_cache_rows: list[str] = []
+        # Cached wrapped groups are keyed by immutable logical text and scoped
+        # to the current width and watch rules. Only the retained display tail
+        # (plus its boundary line) is cached, not an unbounded message history.
+        self._display_groups: dict[str, tuple[list[str], list[int], int]] = {}
+        self._display_group_width: int | None = None
+        self._render_defer_depth = 0
+        self._render_pending = False
+        self._render_pending_clear = False
 
-    def _invalidate_display_cache(self) -> None:
+    def _invalidate_display_cache(self, *, keep_groups: bool = False) -> None:
         self._display_cache_width = None
         self._display_cache_rows = []
+        if not keep_groups:
+            self._display_groups.clear()
+            self._display_group_width = None
+
+    @contextmanager
+    def defer_render(self):
+        """Coalesce local UI mutations; do not hold the lock during disk I/O."""
+        with self.lock:
+            self._render_defer_depth += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self._render_defer_depth -= 1
+                if not self._render_defer_depth and self._render_pending:
+                    clear = self._render_pending_clear
+                    self._render_pending = self._render_pending_clear = False
+                    self.render(full_clear=clear)
 
     def start(self) -> None:
         with self.lock:
@@ -612,6 +644,8 @@ class MudUi:
 
     def set_watches_enabled(self, enabled: bool) -> None:
         with self.lock:
+            if self.watches_enabled == enabled:
+                return
             self.watches_enabled = enabled
             self._invalidate_display_cache()
             self.render()
@@ -650,7 +684,7 @@ class MudUi:
                 retained.append(value)
                 budget -= len(value)
             self.lines = list(reversed(retained)) or [""]
-            self._invalidate_display_cache()
+            self._invalidate_display_cache(keep_groups=True)
             self.render()
 
     def _body_height(self) -> int:
@@ -661,27 +695,50 @@ class MudUi:
     def _display_lines(self, width: int) -> list[str]:
         if self._display_cache_width == width:
             return self._display_cache_rows
-        rows: deque[str] = deque()
-        cache_bytes = 0
+        old_groups = self._display_groups if self._display_group_width == width else {}
+        groups: dict[str, tuple[list[str], list[int], int]] = {}
+        tail: list[list[str]] = []
+        remaining_rows = MAX_DISPLAY_CACHE_ROWS
+        remaining_bytes = MAX_DISPLAY_CACHE_BYTES
         rules = list(self.watch_rules) if self.watches_enabled else []
-        for line in self.lines:
+        # Work backwards: the old forward eviction algorithm retained exactly
+        # the newest contiguous suffix fitting both limits. Stop at its first
+        # excluded row instead of wrapping lines that cannot be displayed.
+        for line in reversed(self.lines):
+            if remaining_rows <= 0:
+                break
             raw_line = str(line)
-            bounded = _clip_ansi_line(raw_line, MAX_SCROLLBACK_LINE_CHARS)
-            try:
-                display_line = apply_watch_rules(bounded, rules)
-                rendered = wrap_ansi(display_line, width)
-            except Exception:
-                rendered = wrap_ansi(strip_ansi(bounded), width)
-            for row in rendered:
-                rows.append(row)
-                cache_bytes += len(row.encode("utf-8", "replace"))
-                # Count encoded data, not only row count. The budget is a
-                # proxy for heap/RSS, not a claim of a strict Python RSS cap.
-                while rows and (len(rows) > MAX_DISPLAY_CACHE_ROWS or cache_bytes > MAX_DISPLAY_CACHE_BYTES):
-                    removed = rows.popleft()
-                    cache_bytes -= len(removed.encode("utf-8", "replace"))
+            group = groups.get(raw_line) or old_groups.get(raw_line)
+            if group is None:
+                bounded = _clip_ansi_line(raw_line, MAX_SCROLLBACK_LINE_CHARS)
+                try:
+                    rendered = wrap_ansi(apply_watch_rules(bounded, rules), width)
+                except Exception:
+                    rendered = wrap_ansi(strip_ansi(bounded), width)
+                sizes = [len(row.encode("utf-8", "replace")) for row in rendered]
+                group = (rendered, sizes, sum(sizes))
+            rendered, sizes, total = group
+            if len(rendered) <= remaining_rows and total <= remaining_bytes:
+                groups[raw_line] = group
+                tail.append(rendered)
+                remaining_rows -= len(rendered)
+                remaining_bytes -= total
+                continue
+            # A partially retained logical line must be clipped by rendered
+            # rows, not by text characters or escape-sequence boundaries.
+            offset = len(rendered)
+            while offset > 0 and remaining_rows and sizes[offset - 1] <= remaining_bytes:
+                offset -= 1
+                remaining_rows -= 1
+                remaining_bytes -= sizes[offset]
+            if offset < len(rendered):
+                groups[raw_line] = group
+                tail.append(rendered[offset:])
+            break
+        self._display_groups = groups
+        self._display_group_width = width
         self._display_cache_width = width
-        self._display_cache_rows = list(rows) or [""]
+        self._display_cache_rows = [row for group in reversed(tail) for row in group] or [""]
         return self._display_cache_rows
 
     @staticmethod
@@ -844,6 +901,10 @@ class MudUi:
 
     def render(self, full_clear: bool = False) -> None:
         if not self.started:
+            return
+        if self._render_defer_depth:
+            self._render_pending = True
+            self._render_pending_clear |= full_clear
             return
         width, height = shutil.get_terminal_size((100, 30))
         input_rows, input_cursor_row, input_cursor_col = self._input_window(width, height)
