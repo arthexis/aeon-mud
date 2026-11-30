@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
+from contextlib import nullcontext
 import ctypes
 import getpass
 import hashlib
@@ -500,6 +501,9 @@ def command_self_test(_args: argparse.Namespace) -> None:
                     self.profile_config_path: Path | None = None
                     self.lines = [""]
                     self.lock = threading.RLock()
+
+                def defer_render(self):
+                    return nullcontext()
 
                 def set_status(self, text: str) -> None:
                     self.status = text
