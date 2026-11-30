@@ -104,7 +104,7 @@ class WatchEventBus:
                     continue
                 for rule in rules:
                     try:
-                        matched = rule.match(clean)
+                        matched = rule.match_plain(clean)
                     except (ValueError, re.error):
                         continue
                     if matched is None:
