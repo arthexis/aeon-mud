@@ -28,6 +28,7 @@ MAX_EVENT_LINE = 1024
 MAX_PENDING_EVENTS = 128
 MAX_EVENT_RECEIPTS = 128
 DEFAULT_COOLDOWN = 5.0
+DEFAULT_SOUND_MOTIF = "aeon-mud"
 
 
 def parse_sound(value: str) -> tuple[str | None, str]:
@@ -42,10 +43,7 @@ def parse_sound(value: str) -> tuple[str | None, str]:
 
 def sound_argv(value: str) -> list[str]:
     motif, name = parse_sound(value)
-    argv = ["gway-lcd-sound", "sound", "play", name]
-    if motif is not None:
-        argv.extend(["--motif", motif])
-    return argv
+    return ["gway-lcd-sound", "sound", "play", name, "--motif", motif or DEFAULT_SOUND_MOTIF]
 
 
 def lcd_argv(label: str) -> list[str]:
