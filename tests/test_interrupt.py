@@ -26,6 +26,7 @@ class InterruptTests(unittest.TestCase):
         reader.read_key.side_effect = KeyboardInterrupt
         ui = mock.MagicMock(spec=terminal.MudUi)
         ui.started = True
+        ui.status_message = ""
         transcript = mock.MagicMock(spec=transcript_module.Transcript)
         transcript.path = None
 
