@@ -49,6 +49,34 @@ class WatchEventTests(unittest.TestCase):
             with self.subTest(item=item), self.assertRaises(ValueError):
                 commands.parse_watch_with_actions(item)
 
+    def test_remote_capture_dispatch_and_persistence(self):
+        args = commands.parse_watch_with_actions('"You get [item]" --remote "Found [item]"')
+        self.assertEqual(args[-1], "Found [item]")
+        rule = terminal.make_watch_rule("You get [item]", "cyan", remote="Found [item]", cooldown=0)
+        restored = terminal.watch_rules_from_data(terminal.watch_rules_to_data([rule]))[0]
+        self.assertEqual(restored.remote, rule.remote)
+        self.assertIn("remote=", terminal.describe_watch_rules([restored]))
+        calls = []
+        bus = watch_events.WatchEventBus(executor=calls.append)
+        bus.feed("You get --help {1}\n", (restored,), self.profile())
+        bus.pending.join()
+        self.assertEqual(calls[0][:4], ["gway-remote", "notify", "MUD watch", "--message=Found --help {1}"])
+        self.assertTrue(calls[0][4].startswith("--id="))
+        self.assertTrue(calls[0][5].startswith("--time="))
+        bus.close()
+        regex = terminal.make_watch_rule(r"(?P<actor>\w+) deals (\d+)", "red", use_regex=True,
+                                         remote="[actor] dealt {2} ({0})", cooldown=0)
+        calls.clear()
+        bus = watch_events.WatchEventBus(executor=calls.append)
+        bus.feed("Merlin deals 42\n", (regex,), self.profile())
+        bus.pending.join()
+        self.assertEqual(calls[0][3], "--message=Merlin dealt 42 (Merlin deals 42)")
+        bus.close()
+        with self.assertRaisesRegex(ValueError, "unknown remote capture"):
+            terminal.make_watch_rule("hello [name]", "red", remote="[missing]")
+        self.assertIn("--remote", commands.LOCAL_HELP["//watch"])
+        self.assertIn("--list", commands.LOCAL_HELP["//watch"])
+
     def test_persistence_and_legacy_rule_upgrade(self):
         old = terminal.watch_rules_from_data([{"pattern": "alert", "color": "red"}])
         self.assertEqual(terminal.watch_rules_to_data(old), [{"pattern": "alert", "color": "red"}])

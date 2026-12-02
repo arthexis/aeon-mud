@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 import uuid
+import unicodedata
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any
@@ -53,10 +54,47 @@ def lcd_argv(label: str) -> list[str]:
     return ["gway-lcd-sound", "lcd", "show", "MUD WATCH", label[:16], "--seconds", "15"]
 
 
+_REMOTE_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*|\d+)\}|\[([A-Za-z_][A-Za-z0-9_]*|\d+)\]")
+
+
+def validate_remote_template(value: str, regex: re.Pattern[str] | None = None) -> None:
+    if not isinstance(value, str) or not value.strip() or len(value) > 1024 or any(
+        unicodedata.category(c).startswith("C") for c in value
+    ):
+        raise ValueError("remote message must be 1-1024 printable characters")
+    if regex is not None:
+        for found in _REMOTE_PLACEHOLDER.finditer(value):
+            key = found[1] or found[2]
+            if key not in regex.groupindex and not (key.isascii() and key.isdecimal() and int(key) <= regex.groups):
+                raise ValueError(f"unknown remote capture: {key}")
+
+
+def remote_argv(event: dict[str, Any]) -> list[str]:
+    captures = event["captures"]
+    groups = {"0": event["matched_text"], **{str(i): v for i, v in enumerate(captures["groups"], 1)}}
+    groups.update(captures["named"])
+
+    def substitute(found: re.Match[str]) -> str:
+        key = found[1] or found[2]
+        if key not in groups or groups[key] is None:
+            raise ValueError(f"missing remote capture: {key}")
+        return str(groups[key])
+
+    # Single pass: server-provided text is never interpreted as a template or option.
+    message = _REMOTE_PLACEHOLDER.sub(substitute, event["remote"])
+    message = "".join(" " if unicodedata.category(c).startswith("C") else c for c in message).strip()[:1024]
+    if not message:
+        raise ValueError("empty remote message")
+    return ["gway-remote", "notify", "MUD watch", "--message=" + message,
+            "--id=" + event["event_id"], "--time=" + event["timestamp"]]
+
+
 def _run_local(argv: list[str]) -> None:
     # These portable rules may run on a machine without the GWay provider.
     # Absence is a supported no-op; no shell or privileged fallback is used.
-    if shutil.which("gway-lcd-sound") is None:
+    if shutil.which(argv[0]) is None:
+        if argv[0] == "gway-remote":
+            raise FileNotFoundError("gway-remote unavailable")
         return
     subprocess.run(argv, check=True, stdin=subprocess.DEVNULL,
                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -126,6 +164,8 @@ class WatchEventBus:
                         "pattern": rule.pattern,
                         "message": clean,
                         "captures": rule.captures(matched),
+                        "matched_text": matched.group(0),
+                        "remote": getattr(rule, "remote", None),
                         "email": getattr(rule, "email", False),
                         "sound": getattr(rule, "sound", None),
                         "lcd": getattr(rule, "lcd", None),
@@ -156,6 +196,11 @@ class WatchEventBus:
                 if event["lcd"]:
                     actions.append(lcd_argv(event["lcd"]))
                 errors: list[str] = []
+                if event.get("remote"):
+                    try:
+                        actions.append(remote_argv(event))
+                    except ValueError as exc:
+                        errors.append("remote:" + type(exc).__name__)
                 # Email is independently rate-limited across rules: no more
                 # than one per 60s and ten per hour per session.
                 if event.get("email"):
