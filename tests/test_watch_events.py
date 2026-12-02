@@ -17,7 +17,7 @@ class WatchEventTests(unittest.TestCase):
     def test_sound_names_and_argv(self):
         self.assertEqual(watch_events.parse_sound("notice"), (None, "notice"))
         self.assertEqual(watch_events.sound_argv("notice"),
-                         ["gway-lcd-sound", "sound", "play", "notice"])
+                         ["gway-lcd-sound", "sound", "play", "notice", "--motif", "aeon-mud"])
         self.assertEqual(watch_events.parse_sound("github.warning"), ("github", "warning"))
         self.assertEqual(watch_events.sound_argv("github.warning"),
                          ["gway-lcd-sound", "sound", "play", "warning", "--motif", "github"])
@@ -28,6 +28,23 @@ class WatchEventTests(unittest.TestCase):
             "gway-lcd-sound", "lcd", "show", "MUD WATCH", "Warning", "--seconds", "15"])
         with self.assertRaises(ValueError):
             watch_events.lcd_argv("unsafe\ntext")
+
+    def test_default_motif_for_existing_watches_and_silent_rules(self):
+        rules = terminal.watch_rules_from_data([
+            {"pattern": "alert", "color": "yellow", "sound": "notice"},
+            {"pattern": "danger", "color": "red", "sound": "github.warning"},
+            {"pattern": "quiet", "color": "cyan"},
+        ])
+        calls = []
+        bus = watch_events.WatchEventBus(executor=calls.append)
+        bus.feed("alert\ndanger\nquiet\n", tuple(rules), self.profile())
+        bus.pending.join()
+        bus.close()
+        self.assertEqual(calls, [
+            ["gway-lcd-sound", "sound", "play", "notice", "--motif", "aeon-mud"],
+            ["gway-lcd-sound", "sound", "play", "warning", "--motif", "github"],
+        ])
+        self.assertEqual(terminal.watch_rules_to_data(rules)[0]["sound"], "notice")
 
     def test_watch_command_actions_and_legacy(self):
         self.assertEqual(commands.parse_watch_with_actions('"You have mail" --color cyan --sound github.notice --lcd "NEW MAIL" --cooldown 30'),
