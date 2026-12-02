@@ -550,6 +550,8 @@ def receiver_loop(
             assert decoder is not None
             text = decoder.feed(output)
             recorded = transcript.write("recv", text)
+            if text and controller.ui.status_message == "Waiting for server output ...":
+                controller.ui.set_status("")
             controller.ui.append_output(text)
             controller.observe_output(text)
             if controller.character_login is not None and controller.trigger_login_sent:
@@ -570,6 +572,9 @@ def session_loop(
 ) -> None:
     if (profile.protocol == "plain" or profile.proxy_command) and not profile.allow_plaintext:
         raise SystemExit("Refusing plaintext Telnet until --allow-plaintext is set on the profile or command.")
+    # Keep a visible, flushed startup message before DNS/TLS or local setup.
+    # In particular the alternate screen is not entered until the UI is ready.
+    print(f"Connecting to {profile.host}:{profile.port} ({profile.protocol}) ...", flush=True)
     private_peer_required = False
     public_approval_given = False
     if profile.allow_plaintext and profile.protocol != "tls" and profile.require_private_host and not profile.proxy_command and not profile.socks5_host:
@@ -628,6 +633,7 @@ def session_loop(
         transport.close()
         raise
 
+    print("Connected; preparing terminal ...", flush=True)
     # This initialization occurs after socket/proxy creation: it must be
     # transactional, otherwise a Transcript/MudUi/Thread error leaks transport.
     try:
@@ -661,11 +667,19 @@ def session_loop(
             controller.machines.persistence_fault = str(exc)
             ui.set_status(f"Machine automation disabled: {exc}")
         stop = threading.Event()
-        receiver = threading.Thread(
-            target=receiver_loop,
-            args=(stop, transcript, controller),
-            daemon=True,
-        )
+        receiver_errors: list[Exception] = []
+
+        def receive() -> None:
+            # An unexpected decoder/observer failure must not leave the main
+            # loop displaying an empty screen with a dead receiver thread.
+            try:
+                receiver_loop(stop, transcript, controller)
+            except Exception as exc:
+                receiver_errors.append(exc)
+            finally:
+                stop.set()
+
+        receiver = threading.Thread(target=receive, daemon=True)
     except BaseException:
         if "controller" in locals() and controller.machines is not None:
             controller.machines.close()
@@ -675,6 +689,8 @@ def session_loop(
 
     try:
         reader = KeyReader()
+        if not initial_banner and not ui.status_message:
+            ui.set_status("Waiting for server output ...")
         ui.start()
         if initial_banner:
             controller.mark_server_output()
@@ -802,5 +818,7 @@ def session_loop(
                 ui.close()
         if transcript.path:
             print(f"Log: {transcript.path}")
+    if receiver_errors:
+        raise RuntimeError("MUD receiver stopped unexpectedly") from receiver_errors[0]
 
 
