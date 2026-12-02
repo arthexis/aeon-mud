@@ -15,7 +15,7 @@ from .profiles import Profile, HistoryStore
 from .terminal_text import *
 from .input import InputLayout, layout_input_buffer
 from .realm_watches import load_realm_watches
-from .watch_events import WatchEventBus, parse_sound, lcd_argv, DEFAULT_COOLDOWN
+from .watch_events import WatchEventBus, parse_sound, lcd_argv, DEFAULT_COOLDOWN, validate_remote_template
 
 @dataclass(frozen=True)
 class WatchRule:
@@ -29,6 +29,7 @@ class WatchRule:
     search: bool = False
     use_regex: bool = False
     email: bool = False
+    remote: str | None = None
 
     def match(self, line: str) -> re.Match[str] | None:
         return self.match_plain(strip_ansi(str(line)))
@@ -117,7 +118,7 @@ def compile_watch_pattern(pattern: str, *, use_regex: bool = False) -> re.Patter
 def make_watch_rule(
     pattern: str, color: str, *, sound: str | None = None,
     lcd: str | None = None, cooldown: float = DEFAULT_COOLDOWN,
-    search: bool = False, use_regex: bool = False, email: bool = False,
+    search: bool = False, use_regex: bool = False, email: bool = False, remote: str | None = None,
 ) -> WatchRule:
     clean_pattern = strip_outer_quotes(pattern)
     clean_color, sgr = resolve_watch_color(color)
@@ -129,14 +130,18 @@ def make_watch_rule(
         lcd_argv(lcd)
     if isinstance(cooldown, bool) or not isinstance(cooldown, (int, float)) or not 0 <= cooldown <= 86400:
         raise ValueError("cooldown must be between 0 and 86400 seconds")
+    regex = compile_watch_pattern(clean_pattern, use_regex=use_regex)
+    if remote is not None:
+        validate_remote_template(remote, regex)
     return WatchRule(
         pattern=clean_pattern,
         color=clean_color,
         sgr=sgr,
-        regex=compile_watch_pattern(clean_pattern, use_regex=use_regex),
+        regex=regex,
         search=search,
         use_regex=use_regex,
         email=email,
+        remote=remote,
         sound=sound,
         lcd=lcd,
         cooldown=float(cooldown),
@@ -167,7 +172,8 @@ def describe_watch_rules(rules: list[WatchRule]) -> str:
         + (" --email" if rule.email else "")
         + (f" sound={rule.sound}" if rule.sound else "")
         + (f" lcd={rule.lcd}" if rule.lcd else "")
-        + (f" cooldown={rule.cooldown:g}s" if rule.sound or rule.lcd or rule.email else "")
+        + (f" remote={rule.remote!r}" if rule.remote else "")
+        + (f" cooldown={rule.cooldown:g}s" if rule.sound or rule.lcd or rule.email or rule.remote else "")
         for rule in rules
     )
 
@@ -218,7 +224,9 @@ def watch_rules_to_data(rules: list[WatchRule]) -> list[dict[str, Any]]:
             item["sound"] = rule.sound
         if rule.lcd is not None:
             item["lcd"] = rule.lcd
-        if rule.sound or rule.lcd or rule.email:
+        if rule.remote is not None:
+            item["remote"] = rule.remote
+        if rule.sound or rule.lcd or rule.email or rule.remote:
             item["cooldown"] = rule.cooldown
         result.append(item)
     return result
@@ -248,7 +256,7 @@ def watch_rules_from_data(data: Any) -> list[WatchRule]:
         use_regex = item.get("re", False)
         email = item.get("email", False)
         rules.append(make_watch_rule(pattern, color, sound=sound, lcd=lcd, cooldown=cooldown,
-                                     search=search, use_regex=use_regex, email=email))
+                                     search=search, use_regex=use_regex, email=email, remote=item.get("remote")))
     return rules
 
 
@@ -605,10 +613,10 @@ class MudUi:
     def add_watch(
         self, pattern: str, color: str, *, sound: str | None = None,
         lcd: str | None = None, cooldown: float = DEFAULT_COOLDOWN,
-        search: bool = False, use_regex: bool = False, email: bool = False,
+        search: bool = False, use_regex: bool = False, email: bool = False, remote: str | None = None,
     ) -> WatchRule:
         rule = make_watch_rule(pattern, color, sound=sound, lcd=lcd, cooldown=cooldown,
-                               search=search, use_regex=use_regex, email=email)
+                               search=search, use_regex=use_regex, email=email, remote=remote)
         with self.lock:
             self.watch_rules = [existing for existing in self.watch_rules if existing.pattern != rule.pattern]
             self.watch_rules.append(rule)
