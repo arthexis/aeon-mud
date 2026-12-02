@@ -11,7 +11,7 @@ from .input import KeyReader
 from .terminal import *
 from .transcript import Transcript, resolve_log_path
 from .realm_watches import save_realm_watches
-from .watch_events import DEFAULT_COOLDOWN, parse_sound, lcd_argv
+from .watch_events import DEFAULT_COOLDOWN, parse_sound, lcd_argv, validate_remote_template
 from .puppet import PuppetServer
 from .triggers import handle_trigger_command
 from .machine_bridge import handle_machine_command
@@ -239,7 +239,7 @@ def handle_unwatch_command(line: str, transcript: Transcript, ui: MudUi) -> bool
     return True
 
 
-def parse_watch_with_actions(argument: str) -> tuple[str, str, str | None, str | None, float, bool, bool, bool]:
+def parse_watch_with_actions(argument: str, *, include_remote: bool = False) -> tuple:
     """Read optional actions, preserving legacy PATTERN and PATTERN COLOR."""
     try:
         tokens = shlex.split(argument)
@@ -251,6 +251,7 @@ def parse_watch_with_actions(argument: str) -> tuple[str, str, str | None, str |
     search = False
     use_regex = False
     email = False
+    remote: str | None = None
     color: str | None = None
     words: list[str] = []
     index = 0
@@ -264,7 +265,7 @@ def parse_watch_with_actions(argument: str) -> tuple[str, str, str | None, str |
             else:
                 email = True
             index += 1
-        elif token in ("--sound", "--lcd", "--cooldown", "--color"):
+        elif token in ("--sound", "--lcd", "--cooldown", "--color", "--remote"):
             if index + 1 >= len(tokens) or tokens[index + 1].startswith("--"):
                 raise ValueError(f"{token} requires a value")
             value = tokens[index + 1]
@@ -274,6 +275,9 @@ def parse_watch_with_actions(argument: str) -> tuple[str, str, str | None, str |
             elif token == "--lcd":
                 lcd_argv(value)
                 lcd = value
+            elif token == "--remote":
+                validate_remote_template(value)
+                remote = value
             elif token == "--color":
                 resolve_watch_color(value)
                 color = value
@@ -302,7 +306,8 @@ def parse_watch_with_actions(argument: str) -> tuple[str, str, str | None, str |
         inferred_color = color
     if not 0 <= cooldown <= 86400:
         raise ValueError("--cooldown requires seconds 0-86400")
-    return pattern, inferred_color, sound, lcd, cooldown, search, use_regex, email
+    parsed = (pattern, inferred_color, sound, lcd, cooldown, search, use_regex, email)
+    return (*parsed, remote) if include_remote or remote is not None else parsed
 
 
 def handle_watch_command(line: str, transcript: Transcript, ui: MudUi) -> bool:
@@ -314,7 +319,7 @@ def handle_watch_command(line: str, transcript: Transcript, ui: MudUi) -> bool:
 
 def _handle_watch_argument(argument: str, transcript: Transcript, ui: MudUi) -> bool:
     lowered = argument.lower()
-    if not argument or lowered in {"list", "status", "?"}:
+    if not argument or lowered in {"list", "--list", "status", "?"}:
         confirm_local_command(transcript, ui, ui.describe_watches())
         return True
     if lowered in {"clear", "off"}:
@@ -332,9 +337,9 @@ def _handle_watch_argument(argument: str, transcript: Transcript, ui: MudUi) -> 
         confirm_local_command(transcript, ui, f"Removed watch: {pattern}" if removed else f"No watch matched: {pattern}")
         return True
     try:
-        pattern, color, sound, lcd, cooldown, search, use_regex, email = parse_watch_with_actions(argument)
+        pattern, color, sound, lcd, cooldown, search, use_regex, email, remote = parse_watch_with_actions(argument, include_remote=True)
         rule = ui.add_watch(pattern, color, sound=sound, lcd=lcd, cooldown=cooldown,
-                            search=search, use_regex=use_regex, email=email)
+                            search=search, use_regex=use_regex, email=email, remote=remote)
         ui.set_watches_enabled(True)
         persist_watches(transcript, ui)
     except ValueError as exc:
@@ -345,6 +350,7 @@ def _handle_watch_argument(argument: str, transcript: Transcript, ui: MudUi) -> 
         details += (" --search" if rule.search else "")
         details += (" --re" if rule.use_regex else "")
         details += (" --email" if rule.email else "")
+        details += (f" --remote {shlex.quote(rule.remote)}" if rule.remote else "")
         confirm_local_command(transcript, ui, f"Watching {rule.pattern} as {rule.color}{details}")
     return True
 
@@ -456,14 +462,45 @@ def handle_log_command(line: str, transcript: Transcript, ui: MudUi) -> bool:
     return True
 
 
+LOCAL_HELP = {
+    "//watch": (
+        "Usage: //watch PATTERN [--color COLOR] [--sound [MOTIF.]SOUND] [--lcd TEXT] "
+        "[--cooldown SECONDS] [--search] [--re] [--email] [--remote MESSAGE]\n"
+        "//watch --list (also list/status/?); //watch clear|off; //watch remove PATTERN\n"
+        "Default yellow, 5s cooldown (0-86400), anchored at line start; --search matches anywhere. "
+        "Quote multiword patterns/messages. --re uses Python regex; otherwise * and [sigil] captures. "
+        "--remote expands [name], {name}, [1], {1} (numbered groups, {0} whole match). "
+        "Unknown captures are rejected. Remote notifications use the configured gway-remote publisher."
+    ),
+    "//unwatch": "Usage: //unwatch [PATTERN] (remove matching rule, or disable all watches without deleting them)",
+    "//trigger": (
+        "Usage: //trigger PATTERN --send RESPONSE [--send RESPONSE ...] "
+        "[--name NAME] [--delay DURATION] [--re] [--search] [--persist] "
+        "[--once-per-session] [--dry-run] [--immediate]\n"
+        "//trigger --list | --status ID | --off ID | --on ID | --rearm ID | --remove ID | "
+        "--clear | --pause-all | --resume-all | --test ID LINE"
+    ),
+    "//machine": "Usage: //machine validate FILE | replay ... | load | list | start | status | diagnose | pause | resume | stop | inspect | trace | step | recover | set | signal",
+    "//puppet": "Usage: //puppet on|off",
+    "//log": "Usage: //log [FILE] [--persist|--switch|--stop|--off|--status]",
+    "//save": "Usage: //save FILE",
+    "//load": "Usage: //load [FILE]",
+    "//help": "Usage: //help or //COMMAND --help",
+}
+
+
 def handle_local_command(line: str, transcript: Transcript, ui: MudUi) -> bool:
+    parts = line.split()
+    if len(parts) == 2 and parts[1] == "--help" and parts[0] in LOCAL_HELP:
+        confirm_local_command(transcript, ui, LOCAL_HELP[parts[0]])
+        return True
     if line == "//help":
         confirm_local_command(
             transcript, ui,
             "Local commands: //help, //machine validate/replay/load/list/start/status/diagnose/pause/resume/stop/inspect/trace/step/recover/set/signal, //puppet on|off, //trigger PATTERN --send RESPONSE, //trigger --list, //watch PATTERN [--color COLOR] [--sound [MOTIF.]SOUND] " 
-            "[--lcd TEXT] [--cooldown SECONDS] [--search] [--re] [--email] (yellow default), "
-            "//watch list, //unwatch [PATTERN], //watch clear, //log [FILE] [--persist|--switch|--stop|--off|--status], "
-            "//save FILE, //load [FILE]. Watches persist per host:port."
+            "[--lcd TEXT] [--cooldown SECONDS] [--search] [--re] [--email] [--remote MESSAGE] (yellow default), "
+            "//watch --list, //unwatch [PATTERN], //watch clear, //log [FILE] [--persist|--switch|--stop|--off|--status], "
+            "//save FILE, //load [FILE]. Watches persist per host:port. Use //COMMAND --help for flags."
         )
         return True
     if not line.startswith("//"):
@@ -521,6 +558,9 @@ def send_composed_input(
     for index, line in enumerate(lines):
         if line == "//puppet" or line.startswith("//puppet "):
             action = line[len("//puppet"):].strip().lower()
+            if action == "--help":
+                confirm_local_command(transcript, ui, LOCAL_HELP["//puppet"])
+                continue
             if action == "on":
                 if controller.character_login is None:
                     confirm_local_command(transcript, ui, "Puppet requires a character session started with --login")
