@@ -929,13 +929,13 @@ class MudUi:
         status = (
             f" {self.profile.label()} {self.profile.host}:{self.profile.port} "
             f"PLAINTEXT TELNET {connection} "
-            f"log:{log_state} "
-            "TAB switch CTRL+LEFT/RIGHT words CTRL+K trim CTRL+UP/DOWN history CTRL+N newline CTRL+] quit"
+            f"log:{log_state}"
         )
         if self.scroll_offset:
             status += f" scrollback:{self.scroll_offset}"
         if self.status_message:
-            status += f" | {self.status_message}"
+            status = f" {self.status_message} |" + status
+        status += " TAB switch CTRL+LEFT/RIGHT words CTRL+K trim CTRL+UP/DOWN history CTRL+N newline CTRL+] quit"
         if self.modal_message:
             status = f" {self.modal_message}"
 
