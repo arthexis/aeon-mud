@@ -469,6 +469,7 @@ LOCAL_HELP = {
         "//watch --list (also list/status/?); //watch clear|off; //watch remove PATTERN\n"
         "Default yellow, 5s cooldown (0-86400), anchored at line start; --search matches anywhere. "
         "Quote multiword patterns/messages. --re uses Python regex; otherwise * and [sigil] captures. "
+        "Unqualified --sound uses the aeon-mud motif; MOTIF.SOUND overrides it. "
         "--remote expands [name], {name}, [1], {1} (numbered groups, {0} whole match). "
         "Unknown captures are rejected. Remote notifications use the configured gway-remote publisher."
     ),
