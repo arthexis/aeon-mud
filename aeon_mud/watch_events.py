@@ -22,6 +22,7 @@ from typing import Any
 from .terminal_text import strip_ansi
 from .realm_watches import realm_key
 from .notify_email import send_watch_email
+from .notify_bastion import send_bastion_email
 
 _SOUND_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 MAX_EVENT_LINE = 1024
@@ -212,7 +213,10 @@ class WatchEventBus:
                             self.email_count += 1
                     if allowed:
                         try:
-                            send_watch_email(event)
+                            if isinstance(event['email'], str):
+                                send_bastion_email(event, event['email'])
+                            else:
+                                send_watch_email(event)
                         except (OSError, RuntimeError, ValueError, TimeoutError, smtplib.SMTPException) as exc:
                             errors.append("email:" + type(exc).__name__)
                     else:

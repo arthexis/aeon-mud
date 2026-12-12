@@ -16,6 +16,7 @@ from .terminal_text import *
 from .input import InputLayout, layout_input_buffer
 from .realm_watches import load_realm_watches
 from .watch_events import WatchEventBus, parse_sound, lcd_argv, DEFAULT_COOLDOWN, validate_remote_template
+from .notify_bastion import validate_email_action
 
 @dataclass(frozen=True)
 class WatchRule:
@@ -28,7 +29,7 @@ class WatchRule:
     cooldown: float = DEFAULT_COOLDOWN
     search: bool = False
     use_regex: bool = False
-    email: bool = False
+    email: bool | str = False
     remote: str | None = None
 
     def match(self, line: str) -> re.Match[str] | None:
@@ -118,12 +119,13 @@ def compile_watch_pattern(pattern: str, *, use_regex: bool = False) -> re.Patter
 def make_watch_rule(
     pattern: str, color: str, *, sound: str | None = None,
     lcd: str | None = None, cooldown: float = DEFAULT_COOLDOWN,
-    search: bool = False, use_regex: bool = False, email: bool = False, remote: str | None = None,
+    search: bool = False, use_regex: bool = False, email: bool | str = False, remote: str | None = None,
 ) -> WatchRule:
     clean_pattern = strip_outer_quotes(pattern)
     clean_color, sgr = resolve_watch_color(color)
-    if not all(isinstance(flag, bool) for flag in (search, use_regex, email)):
-        raise ValueError("search, regex and email flags must be booleans")
+    if not all(isinstance(flag, bool) for flag in (search, use_regex)):
+        raise ValueError("search and regex flags must be booleans")
+    validate_email_action(email)
     if sound is not None:
         parse_sound(sound)
     if lcd is not None:
@@ -169,7 +171,7 @@ def describe_watch_rules(rules: list[WatchRule]) -> str:
         f"{rule.pattern}={rule.color}"
         + (" --search" if rule.search else "")
         + (" --re" if rule.use_regex else "")
-        + (" --email" if rule.email else "")
+        + (f" --email {rule.email}" if isinstance(rule.email, str) else " --email" if rule.email else "")
         + (f" sound={rule.sound}" if rule.sound else "")
         + (f" lcd={rule.lcd}" if rule.lcd else "")
         + (f" remote={rule.remote!r}" if rule.remote else "")
@@ -219,7 +221,7 @@ def watch_rules_to_data(rules: list[WatchRule]) -> list[dict[str, Any]]:
         if rule.use_regex:
             item["re"] = True
         if rule.email:
-            item["email"] = True
+            item["email"] = rule.email
         if rule.sound is not None:
             item["sound"] = rule.sound
         if rule.lcd is not None:
@@ -613,7 +615,7 @@ class MudUi:
     def add_watch(
         self, pattern: str, color: str, *, sound: str | None = None,
         lcd: str | None = None, cooldown: float = DEFAULT_COOLDOWN,
-        search: bool = False, use_regex: bool = False, email: bool = False, remote: str | None = None,
+        search: bool = False, use_regex: bool = False, email: bool | str = False, remote: str | None = None,
     ) -> WatchRule:
         rule = make_watch_rule(pattern, color, sound=sound, lcd=lcd, cooldown=cooldown,
                                search=search, use_regex=use_regex, email=email, remote=remote)
