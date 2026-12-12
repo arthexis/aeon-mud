@@ -383,7 +383,7 @@ clears **only the active composer**; the other draft stays untouched.
 - `Ctrl+N`: insert a newline in the wrapped input composer
 - `Ctrl+V`: guarded paste into the active composer (multi-line confirmation retained)
 - `//log [file]`: start logging to `output.log` or to the named file
-- `//watch PATTERN [--color COLOR] [--sound [MOTIF.]SOUND] [--lcd LABEL] [--cooldown SECONDS] [--search] [--re] [--email]`: highlight matching output and optionally deliver a local sound/LCD alert. Matches start at column 1 by default; `--search` searches anywhere in each line, `--re` treats PATTERN as a Python regex, and both flags can be combined. Without `--re`, `*` matches any text. Color defaults to yellow and sound cooldown to 5 seconds. Use `//watch list` to inspect rules.
+- `//watch PATTERN [--color COLOR] [--sound [MOTIF.]SOUND] [--lcd LABEL] [--cooldown SECONDS] [--search] [--re] [--email [bastion:ADDRESS]]`: highlight matching output and optionally deliver a local sound/LCD alert. Matches start at column 1 by default; `--search` searches anywhere in each line, `--re` treats PATTERN as a Python regex, and both flags can be combined. Without `--re`, `*` matches any text. Color defaults to yellow and sound cooldown to 5 seconds. Use `//watch list` to inspect rules.
 - `//unwatch`: disable highlighting without deleting saved rules; `//unwatch PATTERN` removes one rule. A new `//watch` re-enables highlighting.
 - `//help`: list all client-side slash commands
 - `//save file` / `//load [file]`: save and restore session profile settings
@@ -426,7 +426,15 @@ Without `--re`, `*` is a wildcard, but three consecutive asterisks (`***`) match
 
 With `--re`, Python regular-expression groups are used **instead of sigils**. Numbered captures are in `captures.groups` and named regex groups additionally appear in `captures.named`. Every event contains `schema`, `event_id`, `timestamp`, `realm`, `character`, `pattern`, `message`, and `captures`. All fields are bounded to the existing logical-line length; secret login commands remain excluded.
 
-`--email` is a flag, not an email address. Delivery settings are **offline configuration**, not commands to enter in a MUD session. Configure an authenticated, TLS-only SMTP relay in your normal Bash or PowerShell terminal (replace the example values):
+A bare `--email` uses the existing offline SMTP configuration. To use the Bastion relay instead, specify a fixed recipient:
+
+```text
+//watch "You receive [item]" --email bastion:alerts@example.org
+```
+
+Bastion delivery uses the existing GWay Mail v1 mutual-TLS API. Provision a dedicated client identity and private HTTPS route separately; its certificate policy on Bastion must allow the exact recipient and the `notification` purpose. Configure the launching process with `AEON_BASTION_MAIL_ORIGIN` (HTTPS origin only), `AEON_BASTION_MAIL_CA`, `AEON_BASTION_MAIL_CERT` and `AEON_BASTION_MAIL_KEY` (local file paths). No SMTP credentials are required, no redirects or proxies are followed, and there is no fallback to SMTP or automatic resend after an uncertain result. The existing session rate limits apply. The destination is literal, never expanded from captures. Watch exports include the destination but never the local TLS settings or private key. A missing or rejected Bastion delivery is recorded as a failed email action; relay acceptance is not mailbox delivery.
+
+For direct SMTP, `--email` is a flag, not an email address. Delivery settings are **offline configuration**, not commands to enter in a MUD session. Configure an authenticated, TLS-only SMTP relay in your normal Bash or PowerShell terminal (replace the example values):
 
 ```bash
 aeon-mud notify email configure --smtp-host smtp.example.org --smtp-port 465 --tls ssl --from mud@example.org --to alerts@example.org --username mud-user --password-env MUD_SMTP_PASSWORD

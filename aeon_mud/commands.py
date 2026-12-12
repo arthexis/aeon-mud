@@ -12,6 +12,7 @@ from .terminal import *
 from .transcript import Transcript, resolve_log_path
 from .realm_watches import save_realm_watches
 from .watch_events import DEFAULT_COOLDOWN, parse_sound, lcd_argv, validate_remote_template
+from .notify_bastion import validate_email_action
 from .puppet import PuppetServer
 from .triggers import handle_trigger_command
 from .machine_bridge import handle_machine_command
@@ -264,6 +265,12 @@ def parse_watch_with_actions(argument: str, *, include_remote: bool = False) -> 
                 use_regex = True
             else:
                 email = True
+                if index + 1 < len(tokens) and not tokens[index + 1].startswith("--"):
+                    candidate = tokens[index + 1]
+                    if ":" in candidate or "@" in candidate:
+                        validate_email_action(candidate)
+                        email = candidate
+                        index += 1
             index += 1
         elif token in ("--sound", "--lcd", "--cooldown", "--color", "--remote"):
             if index + 1 >= len(tokens) or tokens[index + 1].startswith("--"):
@@ -349,7 +356,7 @@ def _handle_watch_argument(argument: str, transcript: Transcript, ui: MudUi) -> 
         details += (f" lcd={rule.lcd}" if rule.lcd else "")
         details += (" --search" if rule.search else "")
         details += (" --re" if rule.use_regex else "")
-        details += (" --email" if rule.email else "")
+        details += (f" --email {rule.email}" if isinstance(rule.email, str) else " --email" if rule.email else "")
         details += (f" --remote {shlex.quote(rule.remote)}" if rule.remote else "")
         confirm_local_command(transcript, ui, f"Watching {rule.pattern} as {rule.color}{details}")
     return True
@@ -465,7 +472,7 @@ def handle_log_command(line: str, transcript: Transcript, ui: MudUi) -> bool:
 LOCAL_HELP = {
     "//watch": (
         "Usage: //watch PATTERN [--color COLOR] [--sound [MOTIF.]SOUND] [--lcd TEXT] "
-        "[--cooldown SECONDS] [--search] [--re] [--email] [--remote MESSAGE]\n"
+        "[--cooldown SECONDS] [--search] [--re] [--email [bastion:ADDRESS]] [--remote MESSAGE]\n"
         "//watch --list (also list/status/?); //watch clear|off; //watch remove PATTERN\n"
         "Default yellow, 5s cooldown (0-86400), anchored at line start; --search matches anywhere. "
         "Quote multiword patterns/messages. --re uses Python regex; otherwise * and [sigil] captures. "
@@ -499,7 +506,7 @@ def handle_local_command(line: str, transcript: Transcript, ui: MudUi) -> bool:
         confirm_local_command(
             transcript, ui,
             "Local commands: //help, //machine validate/replay/load/list/start/status/diagnose/pause/resume/stop/inspect/trace/step/recover/set/signal, //puppet on|off, //trigger PATTERN --send RESPONSE, //trigger --list, //watch PATTERN [--color COLOR] [--sound [MOTIF.]SOUND] " 
-            "[--lcd TEXT] [--cooldown SECONDS] [--search] [--re] [--email] [--remote MESSAGE] (yellow default), "
+            "[--lcd TEXT] [--cooldown SECONDS] [--search] [--re] [--email [bastion:ADDRESS]] [--remote MESSAGE] (yellow default), "
             "//watch --list, //unwatch [PATTERN], //watch clear, //log [FILE] [--persist|--switch|--stop|--off|--status], "
             "//save FILE, //load [FILE]. Watches persist per host:port. Use //COMMAND --help for flags."
         )
