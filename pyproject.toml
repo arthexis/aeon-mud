@@ -13,6 +13,7 @@ dependencies = ["cryptography>=41; platform_system != \"Windows\"", "PyYAML>=6.0
 aeon-mud = "aeon_mud.cli:main"
 aeon-puppet = "aeon_mud.puppet:main"
 aeon-machine = "aeon_mud.machines:main"
+aeon-evennia = "aeon_mud.evennia_local:main"
 
 [tool.setuptools]
 py-modules = ["aeon_mud_client"]

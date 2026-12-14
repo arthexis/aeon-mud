@@ -1003,3 +1003,45 @@ durable recovery ledger; recovery never silently resumes a nested machine.
 
 **Safety boundary:** advanced machines are opt-in and disabled by default
 until explicitly loaded/started; no new network service or shell execution.
+
+### Local Evennia lab
+
+Use a dedicated loopback-only game rather than an existing realm for watch and
+client testing. The local manager targets Linux (including WSL); it needs
+Python 3.12+ for the Evennia virtual environment. It needs no sudo, Docker,
+public listener or global Python install. [Evennia service controls](https://www.evennia.com/docs/latest/Setup/Running-Evennia.html)
+
+From a checkout (or use the installed `aeon-evennia` equivalent):
+
+```sh
+python scripts/evennia-local.py deploy
+python scripts/evennia-local.py admin --username LabAdmin
+python scripts/evennia-local.py start
+aeon-mud connect evennia-local --login LabAdmin
+python scripts/evennia-local.py status
+python scripts/evennia-local.py stop
+```
+
+`deploy` initializes and migrates the pinned Evennia 6.1.0 game in a private
+user directory; it never starts it. The default local Telnet port is 4400, with
+a separate loopback control port 4401. `--root PATH` (before the subcommand)
+selects another private directory. Give concurrent labs distinct ports and
+profile names. The manager refuses unrecognized or partly initialized
+directories instead of wiping them. `show` prints nonsecret settings;
+`configure --name NAME --port PORT --amp-port PORT` changes a stopped
+lab. `restart` uses the lab's own verified service.
+
+`admin` requires the lab to be stopped. It creates the initial administrator
+or rotates that same account's password; it will not promote a normal account.
+The password is entered without echo, sent to the management process through
+stdin, and saved through Aeon MUD's existing encrypted, endpoint-bound
+credential store. Existing unrelated profiles are left alone. The named
+profile uses plaintext Telnet **only on 127.0.0.1**. Use the explicit
+`--login LabAdmin` form so the client sends the credential without writing it
+to command history or a transcript.
+
+For a watch acceptance, use `//watch "MATCH FROM TEST SERVER" --remote
+"Distinct message shown on Android"` on one synthetic realm. Confirm the queued
+event, Watchtower receipt, and the **distinct configured message**, not the
+matched line, on the chosen Android device. This script does not change GWay
+publisher grants or Android push configuration.
