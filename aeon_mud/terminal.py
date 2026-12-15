@@ -6,7 +6,7 @@ import re
 import shutil
 import sys
 import threading
-from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +14,9 @@ from .config import *
 from .profiles import Profile, HistoryStore
 from .terminal_text import *
 from .input import InputLayout, layout_input_buffer
+from .realm_watches import load_realm_watches
+from .watch_events import WatchEventBus, parse_sound, lcd_argv, DEFAULT_COOLDOWN, validate_remote_template
+from .notify_bastion import validate_email_action
 
 @dataclass(frozen=True)
 class WatchRule:
@@ -21,9 +24,29 @@ class WatchRule:
     color: str
     sgr: str
     regex: re.Pattern[str]
+    sound: str | None = None
+    lcd: str | None = None
+    cooldown: float = DEFAULT_COOLDOWN
+    search: bool = False
+    use_regex: bool = False
+    email: bool | str = False
+    remote: str | None = None
+
+    def match(self, line: str) -> re.Match[str] | None:
+        return self.match_plain(strip_ansi(str(line)))
+
+    def match_plain(self, plain: str) -> re.Match[str] | None:
+        """Match a logical line whose ANSI sequences were already stripped."""
+        return self.regex.search(plain) if self.search else self.regex.match(plain)
 
     def matches(self, line: str) -> bool:
-        return self.regex.match(strip_ansi(str(line))) is not None
+        return self.match(line) is not None
+
+    def captures(self, matched: re.Match[str]) -> dict[str, Any]:
+        return {
+            "named": {key: value for key, value in matched.groupdict().items() if value is not None},
+            "groups": [value for value in matched.groups()],
+        }
 
 
 def strip_outer_quotes(text: str) -> str:
@@ -48,29 +71,92 @@ def resolve_watch_color(color: str) -> tuple[str, str]:
     raise ValueError("unknown color; use red, green, yellow, blue, magenta, cyan, white, gray, or bright-*")
 
 
-def compile_watch_pattern(pattern: str) -> re.Pattern[str]:
+def compile_watch_pattern(pattern: str, *, use_regex: bool = False) -> re.Pattern[str]:
     text = strip_outer_quotes(pattern)
     if not text:
         raise ValueError("pattern must not be empty")
-    regex = "^" + ".*".join(re.escape(part) for part in text.split("*"))
-    return re.compile(regex)
+    if len(text) > 256:
+        raise ValueError("watch pattern must be at most 256 characters")
+    if use_regex:
+        expression = text
+    else:
+        # [sigil] captures one field. Wildcards retain the original * syntax.
+        # A trailing capture consumes the remainder of a logical line.
+        pieces: list[str] = []
+        names: set[str] = set()
+        previous = 0
+        # Wildcard * is retained, while *** denotes a literal three-star
+        # marker (common in MUD messages). Backslash-star escapes one literal
+        # asterisk in any other context. Escaped brackets remain literal.
+        tokens = list(re.finditer(
+            r"\\(?:\*|\[|\]|\\)|\*{3}|\[([A-Za-z_][A-Za-z0-9_]{0,31})\]|\*", text
+        ))
+        for index, token in enumerate(tokens):
+            pieces.append(re.escape(text[previous:token.start()]))
+            raw = token.group()
+            name = token.group(1)
+            if raw.startswith("\\"):
+                pieces.append(re.escape(raw[1:]))
+            elif raw == "***":
+                pieces.append(re.escape(raw))
+            elif raw == "*":
+                pieces.append(".*")
+            else:
+                if name in names:
+                    raise ValueError(f"duplicate watch capture: {name}")
+                names.add(name)
+                trailing = index == len(tokens) - 1 and token.end() == len(text)
+                pieces.append(f"(?P<{name}>.+)" if trailing else f"(?P<{name}>.+?)")
+            previous = token.end()
+        pieces.append(re.escape(text[previous:]))
+        expression = "".join(pieces)
+    try:
+        return re.compile(expression)
+    except re.error as exc:
+        raise ValueError(f"invalid watch regex: {exc}") from exc
 
 
-def make_watch_rule(pattern: str, color: str) -> WatchRule:
+def make_watch_rule(
+    pattern: str, color: str, *, sound: str | None = None,
+    lcd: str | None = None, cooldown: float = DEFAULT_COOLDOWN,
+    search: bool = False, use_regex: bool = False, email: bool | str = False, remote: str | None = None,
+) -> WatchRule:
     clean_pattern = strip_outer_quotes(pattern)
     clean_color, sgr = resolve_watch_color(color)
+    if not all(isinstance(flag, bool) for flag in (search, use_regex)):
+        raise ValueError("search and regex flags must be booleans")
+    validate_email_action(email)
+    if sound is not None:
+        parse_sound(sound)
+    if lcd is not None:
+        lcd_argv(lcd)
+    if isinstance(cooldown, bool) or not isinstance(cooldown, (int, float)) or not 0 <= cooldown <= 86400:
+        raise ValueError("cooldown must be between 0 and 86400 seconds")
+    regex = compile_watch_pattern(clean_pattern, use_regex=use_regex)
+    if remote is not None:
+        validate_remote_template(remote, regex)
     return WatchRule(
         pattern=clean_pattern,
         color=clean_color,
         sgr=sgr,
-        regex=compile_watch_pattern(clean_pattern),
+        regex=regex,
+        search=search,
+        use_regex=use_regex,
+        email=email,
+        remote=remote,
+        sound=sound,
+        lcd=lcd,
+        cooldown=float(cooldown),
     )
 
 
 def apply_watch_rules(line: str, rules: list[WatchRule]) -> str:
+    if not rules:
+        return line
+    plain = strip_ansi(str(line))
     for rule in reversed(rules):
         try:
-            matched = rule.matches(line)
+            matched = rule.match_plain(plain) is not None
         except Exception:
             continue
         if matched:
@@ -81,25 +167,71 @@ def apply_watch_rules(line: str, rules: list[WatchRule]) -> str:
 def describe_watch_rules(rules: list[WatchRule]) -> str:
     if not rules:
         return "No watch rules"
-    return "Watches: " + ", ".join(f"{rule.pattern}={rule.color}" for rule in rules)
+    return "Watches: " + ", ".join(
+        f"{rule.pattern}={rule.color}"
+        + (" --search" if rule.search else "")
+        + (" --re" if rule.use_regex else "")
+        + (f" --email {rule.email}" if isinstance(rule.email, str) else " --email" if rule.email else "")
+        + (f" sound={rule.sound}" if rule.sound else "")
+        + (f" lcd={rule.lcd}" if rule.lcd else "")
+        + (f" remote={rule.remote!r}" if rule.remote else "")
+        + (f" cooldown={rule.cooldown:g}s" if rule.sound or rule.lcd or rule.email or rule.remote else "")
+        for rule in rules
+    )
 
 
 def parse_watch_arguments(argument: str) -> tuple[str, str]:
+    """Accept /watch PATTERN [--color COLOR], defaulting to yellow."""
     text = argument.strip()
     if not text:
-        raise ValueError("usage: /watch pattern color")
-    parts = text.rsplit(None, 1)
-    if len(parts) != 2:
-        raise ValueError("usage: /watch pattern color")
-    pattern, color = parts
+        raise ValueError("usage: //watch pattern [--color COLOR]")
+    color = "yellow"
+    marker = " --color "
+    if marker in text:
+        pattern, color = text.rsplit(marker, 1)
+        if not color.strip() or not pattern.strip():
+            raise ValueError("usage: //watch pattern [--color COLOR]")
+    elif text.startswith("--color "):
+        raise ValueError("pattern must not be empty")
+    else:
+        # Compatibility with the previous /watch PATTERN COLOR syntax.
+        parts = text.rsplit(None, 1)
+        if len(parts) == 2:
+            try:
+                resolve_watch_color(parts[1])
+            except ValueError:
+                pattern = text
+            else:
+                pattern, color = parts
+        else:
+            pattern = text
     pattern = strip_outer_quotes(pattern)
     if not pattern:
         raise ValueError("pattern must not be empty")
+    resolve_watch_color(color)
     return pattern, color
 
 
-def watch_rules_to_data(rules: list[WatchRule]) -> list[dict[str, str]]:
-    return [{"pattern": rule.pattern, "color": rule.color} for rule in rules]
+def watch_rules_to_data(rules: list[WatchRule]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for rule in rules:
+        item: dict[str, Any] = {"pattern": rule.pattern, "color": rule.color}
+        if rule.search:
+            item["search"] = True
+        if rule.use_regex:
+            item["re"] = True
+        if rule.email:
+            item["email"] = rule.email
+        if rule.sound is not None:
+            item["sound"] = rule.sound
+        if rule.lcd is not None:
+            item["lcd"] = rule.lcd
+        if rule.remote is not None:
+            item["remote"] = rule.remote
+        if rule.sound or rule.lcd or rule.email or rule.remote:
+            item["cooldown"] = rule.cooldown
+        result.append(item)
+    return result
 
 
 def watch_rules_from_data(data: Any) -> list[WatchRule]:
@@ -115,7 +247,18 @@ def watch_rules_from_data(data: Any) -> list[WatchRule]:
         color = item.get("color")
         if not isinstance(pattern, str) or not isinstance(color, str):
             raise ValueError(f"watch rule {index} must include string pattern and color")
-        rules.append(make_watch_rule(pattern, color))
+        sound = item.get("sound")
+        lcd = item.get("lcd")
+        cooldown = item.get("cooldown", DEFAULT_COOLDOWN)
+        if sound is not None and not isinstance(sound, str):
+            raise ValueError(f"watch rule {index}: sound must be a string")
+        if lcd is not None and not isinstance(lcd, str):
+            raise ValueError(f"watch rule {index}: lcd must be a string")
+        search = item.get("search", False)
+        use_regex = item.get("re", False)
+        email = item.get("email", False)
+        rules.append(make_watch_rule(pattern, color, sound=sound, lcd=lcd, cooldown=cooldown,
+                                     search=search, use_regex=use_regex, email=email, remote=item.get("remote")))
     return rules
 
 
@@ -355,16 +498,52 @@ class MudUi:
         self.secret_entry = False
         self.connected = True
         self.watch_rules: list[WatchRule] = []
+        self.watches_enabled = True
+        try:
+            saved_rules, saved_enabled = load_realm_watches(profile)
+            self.watch_rules = watch_rules_from_data(saved_rules)
+            self.watches_enabled = saved_enabled is True
+        except (OSError, ValueError, TypeError):
+            # Malformed preferences must not prevent connecting to a realm.
+            self.watch_rules = []
         self.profile_config_path: Path | None = None
         self.lock = threading.RLock()
         self.started = False
+        self.watch_bus = WatchEventBus()
+        self.character: str | None = None
         self.original_stdout_mode: int | None = None
         self._display_cache_width: int | None = None
         self._display_cache_rows: list[str] = []
+        # Cached wrapped groups are keyed by immutable logical text and scoped
+        # to the current width and watch rules. Only the retained display tail
+        # (plus its boundary line) is cached, not an unbounded message history.
+        self._display_groups: dict[str, tuple[list[str], list[int], int]] = {}
+        self._display_group_width: int | None = None
+        self._render_defer_depth = 0
+        self._render_pending = False
+        self._render_pending_clear = False
 
-    def _invalidate_display_cache(self) -> None:
+    def _invalidate_display_cache(self, *, keep_groups: bool = False) -> None:
         self._display_cache_width = None
         self._display_cache_rows = []
+        if not keep_groups:
+            self._display_groups.clear()
+            self._display_group_width = None
+
+    @contextmanager
+    def defer_render(self):
+        """Coalesce local UI mutations; do not hold the lock during disk I/O."""
+        with self.lock:
+            self._render_defer_depth += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self._render_defer_depth -= 1
+                if not self._render_defer_depth and self._render_pending:
+                    clear = self._render_pending_clear
+                    self._render_pending = self._render_pending_clear = False
+                    self.render(full_clear=clear)
 
     def start(self) -> None:
         with self.lock:
@@ -382,6 +561,7 @@ class MudUi:
                     sys.stdout.write("\x1b[?1049l")
                 sys.stdout.flush()
             self.started = False
+            self.watch_bus.close()
             if self.original_stdout_mode is not None and os.name == "nt":
                 kernel32 = ctypes.windll.kernel32
                 handle = kernel32.GetStdHandle(-11)
@@ -401,6 +581,8 @@ class MudUi:
     def set_connected(self, value: bool) -> None:
         with self.lock:
             self.connected = value
+            if not value:
+                self.watch_bus.reset_partial()
             self.render()
 
     def set_secret_entry(self, value: bool) -> None:
@@ -430,8 +612,13 @@ class MudUi:
             self.modal_message = ""
             self.render()
 
-    def add_watch(self, pattern: str, color: str) -> WatchRule:
-        rule = make_watch_rule(pattern, color)
+    def add_watch(
+        self, pattern: str, color: str, *, sound: str | None = None,
+        lcd: str | None = None, cooldown: float = DEFAULT_COOLDOWN,
+        search: bool = False, use_regex: bool = False, email: bool | str = False, remote: str | None = None,
+    ) -> WatchRule:
+        rule = make_watch_rule(pattern, color, sound=sound, lcd=lcd, cooldown=cooldown,
+                               search=search, use_regex=use_regex, email=email, remote=remote)
         with self.lock:
             self.watch_rules = [existing for existing in self.watch_rules if existing.pattern != rule.pattern]
             self.watch_rules.append(rule)
@@ -465,16 +652,30 @@ class MudUi:
             self._invalidate_display_cache()
             self.render()
 
+    def set_watches_enabled(self, enabled: bool) -> None:
+        with self.lock:
+            if self.watches_enabled == enabled:
+                return
+            self.watches_enabled = enabled
+            self._invalidate_display_cache()
+            self.render()
+
     def describe_watches(self) -> str:
         with self.lock:
-            return describe_watch_rules(self.watch_rules)
+            return ("Enabled: " if self.watches_enabled else "Disabled: ") + describe_watch_rules(self.watch_rules)
 
-    def append_output(self, text: str) -> None:
+    def append_output(self, text: str, *, watch_events: bool = True) -> None:
         # Cap one received batch as well as retained lines. A long physical
         # line must not bypass max_scrollback (which counts lines only).
         text = _clip_ansi_line(text, MAX_SCROLLBACK_TOTAL_CHARS)
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         with self.lock:
+            # Event detection happens on received logical lines, never on
+            # rendered rows or local confirmation messages.
+            if watch_events and self.watches_enabled and self.watch_rules:
+                self.watch_bus.feed(
+                    text, tuple(self.watch_rules), self.profile, self.character,
+                )
             parts = text.split("\n")
             for index, part in enumerate(parts):
                 if index > 0:
@@ -493,7 +694,7 @@ class MudUi:
                 retained.append(value)
                 budget -= len(value)
             self.lines = list(reversed(retained)) or [""]
-            self._invalidate_display_cache()
+            self._invalidate_display_cache(keep_groups=True)
             self.render()
 
     def _body_height(self) -> int:
@@ -504,27 +705,50 @@ class MudUi:
     def _display_lines(self, width: int) -> list[str]:
         if self._display_cache_width == width:
             return self._display_cache_rows
-        rows: deque[str] = deque()
-        cache_bytes = 0
-        rules = list(self.watch_rules)
-        for line in self.lines:
+        old_groups = self._display_groups if self._display_group_width == width else {}
+        groups: dict[str, tuple[list[str], list[int], int]] = {}
+        tail: list[list[str]] = []
+        remaining_rows = MAX_DISPLAY_CACHE_ROWS
+        remaining_bytes = MAX_DISPLAY_CACHE_BYTES
+        rules = list(self.watch_rules) if self.watches_enabled else []
+        # Work backwards: the old forward eviction algorithm retained exactly
+        # the newest contiguous suffix fitting both limits. Stop at its first
+        # excluded row instead of wrapping lines that cannot be displayed.
+        for line in reversed(self.lines):
+            if remaining_rows <= 0:
+                break
             raw_line = str(line)
-            bounded = _clip_ansi_line(raw_line, MAX_SCROLLBACK_LINE_CHARS)
-            try:
-                display_line = apply_watch_rules(bounded, rules)
-                rendered = wrap_ansi(display_line, width)
-            except Exception:
-                rendered = wrap_ansi(strip_ansi(bounded), width)
-            for row in rendered:
-                rows.append(row)
-                cache_bytes += len(row.encode("utf-8", "replace"))
-                # Count encoded data, not only row count. The budget is a
-                # proxy for heap/RSS, not a claim of a strict Python RSS cap.
-                while rows and (len(rows) > MAX_DISPLAY_CACHE_ROWS or cache_bytes > MAX_DISPLAY_CACHE_BYTES):
-                    removed = rows.popleft()
-                    cache_bytes -= len(removed.encode("utf-8", "replace"))
+            group = groups.get(raw_line) or old_groups.get(raw_line)
+            if group is None:
+                bounded = _clip_ansi_line(raw_line, MAX_SCROLLBACK_LINE_CHARS)
+                try:
+                    rendered = wrap_ansi(apply_watch_rules(bounded, rules), width)
+                except Exception:
+                    rendered = wrap_ansi(strip_ansi(bounded), width)
+                sizes = [len(row.encode("utf-8", "replace")) for row in rendered]
+                group = (rendered, sizes, sum(sizes))
+            rendered, sizes, total = group
+            if len(rendered) <= remaining_rows and total <= remaining_bytes:
+                groups[raw_line] = group
+                tail.append(rendered)
+                remaining_rows -= len(rendered)
+                remaining_bytes -= total
+                continue
+            # A partially retained logical line must be clipped by rendered
+            # rows, not by text characters or escape-sequence boundaries.
+            offset = len(rendered)
+            while offset > 0 and remaining_rows and sizes[offset - 1] <= remaining_bytes:
+                offset -= 1
+                remaining_rows -= 1
+                remaining_bytes -= sizes[offset]
+            if offset < len(rendered):
+                groups[raw_line] = group
+                tail.append(rendered[offset:])
+            break
+        self._display_groups = groups
+        self._display_group_width = width
         self._display_cache_width = width
-        self._display_cache_rows = list(rows) or [""]
+        self._display_cache_rows = [row for group in reversed(tail) for row in group] or [""]
         return self._display_cache_rows
 
     @staticmethod
@@ -688,6 +912,10 @@ class MudUi:
     def render(self, full_clear: bool = False) -> None:
         if not self.started:
             return
+        if self._render_defer_depth:
+            self._render_pending = True
+            self._render_pending_clear |= full_clear
+            return
         width, height = shutil.get_terminal_size((100, 30))
         input_rows, input_cursor_row, input_cursor_col = self._input_window(width, height)
         body_height = max(1, height - 1 - len(input_rows))
@@ -703,31 +931,36 @@ class MudUi:
         status = (
             f" {self.profile.label()} {self.profile.host}:{self.profile.port} "
             f"PLAINTEXT TELNET {connection} "
-            f"log:{log_state} "
-            "TAB switch CTRL+LEFT/RIGHT words CTRL+K trim CTRL+UP/DOWN history CTRL+N newline CTRL+] quit"
+            f"log:{log_state}"
         )
         if self.scroll_offset:
             status += f" scrollback:{self.scroll_offset}"
         if self.status_message:
-            status += f" | {self.status_message}"
+            status = f" {self.status_message} |" + status
+        status += " TAB switch CTRL+LEFT/RIGHT words CTRL+K trim CTRL+UP/DOWN history CTRL+N newline CTRL+] quit"
         if self.modal_message:
             status = f" {self.modal_message}"
 
-        output = ["\x1b[?25l\x1b[H"]
+        # Unix KeyReader puts stdin in raw mode, which disables ONLCR.
+        # Bare LF no longer resets the output column, so line-by-line
+        # rendering must use absolute row/column positioning on *both*
+        # Windows and Unix. Addressing rows also avoids accumulating
+        # terminal auto-wrap state after full-width status/body rows.
+        output = ["\x1b[?25l"]
         if full_clear:
             output.append("\x1b[2J")
-        output.append("\x1b[7m" + truncate_plain(status, width).ljust(width) + "\x1b[0m")
-        output.append("\n")
 
-        for line in visible:
-            output.append("\x1b[2K" + truncate_ansi(line, width) + "\x1b[0m\n")
-        for _ in range(body_height - len(visible)):
-            output.append("\x1b[2K\n")
+        def draw_row(row_number: int, text: str) -> None:
+            output.append(f"\x1b[{row_number};1H\x1b[2K" + text)
+
+        draw_row(1, "\x1b[7m" + truncate_plain(status, width).ljust(width) + "\x1b[0m")
+        for index, line in enumerate(visible):
+            draw_row(index + 2, truncate_ansi(line, width) + "\x1b[0m")
+        for index in range(len(visible), body_height):
+            draw_row(index + 2, "")
 
         for index, row in enumerate(input_rows):
-            output.append("\x1b[2K" + truncate_plain(row, width))
-            if index < len(input_rows) - 1:
-                output.append("\n")
+            draw_row(body_height + index + 2, truncate_plain(row, width))
         cursor_line = 2 + body_height + input_cursor_row
         output.append(
             f"\x1b[{max(1, min(height, cursor_line))};{max(1, min(width, input_cursor_col))}H"

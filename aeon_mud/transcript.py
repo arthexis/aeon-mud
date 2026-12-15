@@ -29,6 +29,14 @@ class Transcript:
         self.mode = profile.transcript
         self.path: Path | None = None
         self.lock = threading.Lock()
+        self.observers = []
+        self.persist = bool(getattr(profile, "log_persist", False) and self.mode == "text")
+        if self.persist:
+            if not profile.transcript_path:
+                raise ValueError("Persistent logging requires a filename")
+            self.mode = "off"
+            self.enable_text_log(profile.transcript_path)
+            return
         if self.mode == "off":
             return
         if self.mode == "encrypted" and not Dpapi.available():
@@ -44,14 +52,17 @@ class Transcript:
         path = resolve_log_path(destination)
         if path.exists() and path.is_dir():
             raise ValueError(f"{path} is a directory")
-        ensure_parent(path)
         with self.lock:
+            if self.mode == "text" and self.path is not None and self.path.resolve() == path.resolve():
+                return self.path
+            # Open before mutating state so unsuccessful switches preserve the old log.
+            ensure_parent(path)
+            with path.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(f"\n--- log started {utc_now()} ---\n")
             self.mode = "text"
             self.path = path
             self.profile.transcript = "text"
             self.profile.transcript_path = str(path)
-            with path.open("a", encoding="utf-8", newline="\n") as handle:
-                handle.write(f"\n--- log started {utc_now()} ---\n")
         return path
 
     def disable(self) -> None:
@@ -60,35 +71,53 @@ class Transcript:
             self.path = None
             self.profile.transcript = "off"
             self.profile.transcript_path = ""
+            self.persist = False
+            self.profile.log_persist = False
 
-    def write(self, direction: str, text: str, secret: bool = False) -> None:
-        if self.mode == "off" or not self.path:
-            return
-        if self.mode == "text":
-            clean_text = "[redacted]" if secret else strip_ansi(text)
-            with self.lock:
-                ensure_parent(self.path)
-                with self.path.open("a", encoding="utf-8", newline="\n") as handle:
+    def _notify(self, direction: str, text: str, secret: bool,
+                log_path: Path | None, log_offset: int | None = None) -> None:
+        # Never create a plaintext Puppet sidecar for encrypted transcripts.
+        if self.mode == "encrypted":
+            log_path, log_offset = None, None
+        recorded = None
+        for observer in tuple(self.observers):
+            result = observer(direction, text, secret=secret, log_path=log_path,
+                              log_offset=log_offset)
+            if isinstance(result, dict) and result.get("kind") == "event":
+                recorded = result
+        return recorded
+
+    def write(self, direction: str, text: str, secret: bool = False) -> dict | None:
+        with self.lock:
+            if self.mode == "off" or not self.path:
+                return self._notify(direction, text, secret, None)
+            path = self.path
+            if self.mode == "text":
+                clean_text = "[redacted]" if secret else strip_ansi(text)
+                ensure_parent(path)
+                with path.open("a", encoding="utf-8", newline="\n") as handle:
                     if direction == "send":
                         handle.write(f"\n> {clean_text}\n")
                     else:
                         handle.write(clean_text)
-            return
-        payload = {
-            "ts": utc_now(),
-            "direction": direction,
-            "text": "[redacted]" if secret else text,
-            "secret": bool(secret),
-        }
-        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        with self.lock:
-            ensure_parent(self.path)
-            with self.path.open("ab") as handle:
+                    offset = handle.tell()
+                return self._notify(direction, text, secret, path, offset)
+            payload = {
+                "ts": utc_now(),
+                "direction": direction,
+                "text": "[redacted]" if secret else text,
+                "secret": bool(secret),
+            }
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ensure_parent(path)
+            with path.open("ab") as handle:
                 if self.mode == "encrypted":
                     encrypted = Dpapi.protect(raw)
                     handle.write(base64.b64encode(encrypted) + b"\n")
                 else:
                     handle.write(raw + b"\n")
+                offset = handle.tell()
+            return self._notify(direction, text, secret, path, offset)
 
 
 def decrypt_transcript(source: Path, destination: Path | None) -> None:

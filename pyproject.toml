@@ -7,10 +7,13 @@ name = "aeon-mud"
 version = "0.1.0"
 description = "Standalone line-oriented Telnet client for MUD sessions."
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["cryptography>=41; platform_system != \"Windows\"", "PyYAML>=6.0,<7"]
 
 [project.scripts]
 aeon-mud = "aeon_mud.cli:main"
+aeon-puppet = "aeon_mud.puppet:main"
+aeon-machine = "aeon_mud.machines:main"
+aeon-evennia = "aeon_mud.evennia_local:main"
 
 [tool.setuptools]
 py-modules = ["aeon_mud_client"]

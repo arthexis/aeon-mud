@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
+from contextlib import nullcontext
 import ctypes
 import getpass
 import hashlib
@@ -40,6 +41,8 @@ from typing import Any, Callable
 from aeon_mud.config import *
 from aeon_mud.profiles import *
 from aeon_mud.security import *
+from aeon_mud.notify_email import email_config_path, load_email_config, save_email_config
+from aeon_mud.realm_transfer import export_realms, import_realms
 from aeon_mud.terminal_text import *
 from aeon_mud.telnet import *
 from aeon_mud.transport import *
@@ -219,8 +222,8 @@ def resolve_secret_profile(name: str) -> Profile:
 
 
 def command_secret_set(args: argparse.Namespace) -> None:
-    if not Dpapi.available():
-        raise SystemExit("Stored secrets require Windows DPAPI")
+    if not SecretStore.available():
+        raise SystemExit("Stored secrets require Windows DPAPI or Python cryptography on Unix")
     if args.character:
         profile = resolve_secret_profile(args.profile)
         character = validate_character_name(args.character)
@@ -235,7 +238,7 @@ def command_secret_set(args: argparse.Namespace) -> None:
         return
     password = args.password or getpass.getpass(f"Password for {args.profile}: ")
     SecretStore().set_password(args.profile, password)
-    print(f"Stored DPAPI-protected password for {args.profile}")
+    print(f"Stored encrypted password for {args.profile}")
 
 
 def command_secret_clear(args: argparse.Namespace) -> None:
@@ -247,6 +250,53 @@ def command_secret_clear(args: argparse.Namespace) -> None:
         return
     SecretStore().clear_password(args.profile)
     print(f"Cleared password for {args.profile}")
+
+
+
+def command_realm_export(args: argparse.Namespace) -> None:
+    count = export_realms(Path(args.file), realm=args.realm)
+    print(f"Exported {count} realm(s) to {args.file}")
+
+
+def command_realm_import(args: argparse.Namespace) -> None:
+    count = import_realms(Path(args.file), replace=args.replace)
+    print(f"Imported {count} realm(s) from {args.file}; existing realm entries "
+          + ("replaced" if args.replace else "merged"))
+
+
+def command_notify_email_configure(args: argparse.Namespace) -> None:
+    """Configure recipient and SMTP transport offline, never a password."""
+    config = {
+        "host": args.smtp_host,
+        "port": args.smtp_port,
+        "tls": args.tls,
+        "from": args.sender,
+        "to": args.to,
+        "enabled": True,
+    }
+    if args.username:
+        config["username"] = args.username
+        config["password_env"] = args.password_env
+    save_email_config(config)
+    print(f"Email notifications enabled for {len(args.to)} recipient(s); configuration: {email_config_path()}")
+
+
+def command_notify_email_show(_args: argparse.Namespace) -> None:
+    config = load_email_config()
+    if config is None:
+        print(f"Email notifications are not configured. Path: {email_config_path()}")
+    else:
+        print(compact_json(config))
+
+
+def command_notify_email_disable(_args: argparse.Namespace) -> None:
+    config = load_email_config()
+    if config is None:
+        print("Email notifications are not configured")
+        return
+    config["enabled"] = False
+    save_email_config(config)
+    print("Email notifications disabled")
 
 
 def command_history_clear(args: argparse.Namespace) -> None:
@@ -264,6 +314,7 @@ def command_paths(_args: argparse.Namespace) -> None:
     print(f"known_hosts: {known_hosts_path()}")
     print(f"history: {history_path()}")
     print(f"secrets: {secrets_path()}")
+    print(f"email_notifications: {email_config_path()}")
     print(f"transcripts: {transcript_dir()}")
 
 
@@ -346,6 +397,9 @@ def command_self_test(_args: argparse.Namespace) -> None:
     assert plain_watch.matches("You see a terminal")
     assert plain_watch.matches("You")
     assert not plain_watch.matches("Then You see a terminal")
+    assert make_watch_rule("You", "cyan", search=True).matches("Then You see a terminal")
+    assert make_watch_rule(r"You\s+see", "cyan", use_regex=True).matches("You see a terminal")
+    assert make_watch_rule(r"see\s+a", "cyan", search=True, use_regex=True).matches("You see a terminal")
     assert apply_watch_rules("You see a terminal", [plain_watch]).startswith("\x1b[36m")
     wildcard_watch = make_watch_rule("You*door", "bright-yellow")
     assert wildcard_watch.matches("You see a door")
@@ -443,9 +497,13 @@ def command_self_test(_args: argparse.Namespace) -> None:
                     self.connected = True
                     self.remembered: list[str] = []
                     self.watch_rules: list[WatchRule] = []
+                    self.watches_enabled = True
                     self.profile_config_path: Path | None = None
                     self.lines = [""]
                     self.lock = threading.RLock()
+
+                def defer_render(self):
+                    return nullcontext()
 
                 def set_status(self, text: str) -> None:
                     self.status = text
@@ -456,11 +514,13 @@ def command_self_test(_args: argparse.Namespace) -> None:
                 def remember(self, line: str) -> None:
                     self.remembered.append(line)
 
-                def append_output(self, text: str) -> None:
+                def append_output(self, text: str, *, watch_events: bool = True) -> None:
                     self.lines.append(text)
 
-                def add_watch(self, pattern: str, color: str) -> WatchRule:
-                    rule = make_watch_rule(pattern, color)
+                def add_watch(
+                    self, pattern: str, color: str, **actions: Any,
+                ) -> WatchRule:
+                    rule = make_watch_rule(pattern, color, **actions)
                     self.watch_rules = [existing for existing in self.watch_rules if existing.pattern != rule.pattern]
                     self.watch_rules.append(rule)
                     return rule
@@ -479,29 +539,33 @@ def command_self_test(_args: argparse.Namespace) -> None:
                 def replace_watches(self, rules: list[WatchRule]) -> None:
                     self.watch_rules = list(rules)
 
+                def set_watches_enabled(self, enabled: bool) -> None:
+                    self.watches_enabled = enabled
+
                 def describe_watches(self) -> str:
                     return describe_watch_rules(self.watch_rules)
 
             ui = FakeUi()
+            assert handle_local_command("//look", transcript, ui) is True
             assert handle_local_command("/look", transcript, ui) is False
-            assert handle_local_command("/watch You say cyan", transcript, ui) is True
+            assert handle_local_command("//watch You say cyan", transcript, ui) is True
             assert len(ui.watch_rules) == 1
             assert ui.watch_rules[0].pattern == "You say"
             assert apply_watch_rules("You say hello", ui.watch_rules).startswith("\x1b[36m")
-            assert handle_local_command("/watch", transcript, ui) is True
+            assert handle_local_command("//watch", transcript, ui) is True
             assert "You say=cyan" in ui.status
             assert any("[client] Watches: You say=cyan" in line for line in ui.lines)
-            assert handle_local_command("/watch remove You say", transcript, ui) is True
+            assert handle_local_command("//watch remove You say", transcript, ui) is True
             assert not ui.watch_rules
-            assert handle_local_command("/watch * red", transcript, ui) is True
+            assert handle_local_command("//watch * red", transcript, ui) is True
             assert apply_watch_rules("anything", ui.watch_rules).startswith("\x1b[31m")
-            assert handle_local_command("/watch clear", transcript, ui) is True
+            assert handle_local_command("//watch clear", transcript, ui) is True
             assert not ui.watch_rules
-            assert handle_local_command("/save", transcript, ui) is True
+            assert handle_local_command("//save", transcript, ui) is True
             assert "usage" in ui.status
-            assert handle_local_command("/watch You cyan", transcript, ui) is True
+            assert handle_local_command("//watch You cyan", transcript, ui) is True
             ui.profile.paste_line_delay = 0.25
-            assert handle_local_command("/save session-profile.json", transcript, ui) is True
+            assert handle_local_command("//save session-profile.json", transcript, ui) is True
             assert ui.profile_config_path == Path("session-profile.json")
             saved = load_json(Path("session-profile.json"), {})
             assert saved["format"] == SESSION_PROFILE_FORMAT
@@ -509,17 +573,17 @@ def command_self_test(_args: argparse.Namespace) -> None:
             assert saved["runtime_settings"]["paste_line_delay"] == 0.25
             ui.clear_watches()
             ui.profile.paste_line_delay = 0.01
-            assert handle_local_command("/load", transcript, ui) is True
+            assert handle_local_command("//load", transcript, ui) is True
             assert ui.profile.paste_line_delay == 0.25
             assert len(ui.watch_rules) == 1
             assert ui.watch_rules[0].matches("You see a gate")
-            assert handle_local_command("/load missing-profile.json", transcript, ui) is True
+            assert handle_local_command("//load missing-profile.json", transcript, ui) is True
             assert ui.status.startswith("Load error:")
-            assert handle_local_command("/log named.log", transcript, ui) is True
+            assert handle_local_command("//log named.log", transcript, ui) is True
             assert transcript.path == Path("named.log")
             transcript.write("recv", "named")
             assert "named" in Path("named.log").read_text(encoding="utf-8")
-            assert handle_local_command("/log off", transcript, ui) is True
+            assert handle_local_command("//log --off", transcript, ui) is True
             assert transcript.path is None
 
             class CaptureTransport(Transport):
@@ -659,6 +723,37 @@ def build_parser() -> argparse.ArgumentParser:
     secret_clear.add_argument("profile")
     secret_clear.add_argument("--character", help="clear only this character's password")
     secret_clear.set_defaults(func=command_secret_clear)
+
+    realm = subparsers.add_parser("realm", help="export/import portable realm watch rules")
+    realm_sub = realm.add_subparsers(dest="realm_command", required=True)
+    realm_export = realm_sub.add_parser("export", help="export all realms, or a single host:port, to JSON")
+    realm_export.add_argument("file")
+    realm_export.add_argument("--realm", help="export only this normalized HOST:PORT")
+    realm_export.set_defaults(func=command_realm_export)
+    realm_import = realm_sub.add_parser("import", help="import realm watch rules from JSON")
+    realm_import.add_argument("file")
+    realm_import.add_argument("--replace", action="store_true",
+                              help="replace all local realm watch settings instead of merging")
+    realm_import.set_defaults(func=command_realm_import)
+
+    notify = subparsers.add_parser("notify", help="configure offline watch notifications")
+    notify_sub = notify.add_subparsers(dest="notify_command", required=True)
+    notify_email = notify_sub.add_parser("email", help="configure TLS SMTP delivery")
+    notify_email_sub = notify_email.add_subparsers(dest="notify_email_command", required=True)
+    email_set = notify_email_sub.add_parser("configure", help="save recipient/SMTP settings; no email is sent")
+    email_set.add_argument("--smtp-host", required=True)
+    email_set.add_argument("--smtp-port", type=int, default=465)
+    email_set.add_argument("--tls", choices=("ssl", "starttls"), default="ssl")
+    email_set.add_argument("--from", dest="sender", required=True, metavar="SENDER")
+    email_set.add_argument("--to", required=True, action="append", metavar="RECIPIENT",
+                           help="recipient; repeat for multiple recipients (max 5)")
+    email_set.add_argument("--username", help="SMTP username, not the password")
+    email_set.add_argument("--password-env", help="name of environment variable containing SMTP password")
+    email_set.set_defaults(func=command_notify_email_configure)
+    email_show = notify_email_sub.add_parser("show", help="inspect saved non-secret configuration")
+    email_show.set_defaults(func=command_notify_email_show)
+    email_disable = notify_email_sub.add_parser("disable", help="disable email while retaining configuration")
+    email_disable.set_defaults(func=command_notify_email_disable)
 
     history = subparsers.add_parser("history", help="manage command history")
     history_sub = history.add_subparsers(dest="history_command", required=True)

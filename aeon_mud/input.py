@@ -1,5 +1,7 @@
 """Terminal keyboard decoding, input layout and reader primitives."""
 from __future__ import annotations
+import codecs
+import errno
 import os
 import re
 import select
@@ -23,6 +25,8 @@ class InputLayout:
 
 
 def key_from_control_char(char: str) -> Key:
+    if char == "":
+        return Key("quit")
     if char in ("\r", "\n"):
         return Key("enter")
     if char in ("\b", "\x7f"):
@@ -165,6 +169,7 @@ class KeyReader:
         self.msvcrt = None
         self.termios = None
         self.original_termios: list[Any] | None = None
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
         if os.name == "nt":
             import msvcrt
 
@@ -181,20 +186,46 @@ class KeyReader:
 
     def close(self) -> None:
         if self.termios is not None and self.original_termios is not None:
-            self.termios.tcsetattr(sys.stdin.fileno(), self.termios.TCSADRAIN, self.original_termios)
-            self.original_termios = None
+            try:
+                self.termios.tcsetattr(sys.stdin.fileno(), self.termios.TCSADRAIN, self.original_termios)
+            except (OSError, self.termios.error) as exc:
+                # A disconnected terminal cannot have its settings restored.
+                if not exc.args or exc.args[0] not in (errno.EIO, errno.ENOTTY, errno.EBADF):
+                    raise
+            finally:
+                self.original_termios = None
 
     def _read_unix_char(self, timeout: float) -> str | None:
-        readable, _, _ = select.select([sys.stdin], [], [], max(0.0, timeout))
-        if not readable:
-            return None
-        return os.read(sys.stdin.fileno(), 1).decode("utf-8", "ignore")
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            readable, _, _ = select.select([sys.stdin], [], [], max(0.0, deadline - time.monotonic()))
+            if not readable:
+                return None
+            try:
+                raw = os.read(sys.stdin.fileno(), 1)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                # Some PTYs report a hangup as EIO instead of EOF.
+                raw = b""
+            if not raw:
+                self._decoder.reset()
+                return ""
+            char = self._decoder.decode(raw)
+            if char:
+                return char
+            # An incomplete UTF-8 character is not EOF. Retain its bytes
+            # across calls, without extending the caller's timeout.
+            if time.monotonic() >= deadline:
+                return None
 
     def _read_unix_escape(self) -> Key:
         chars = ["\x1b"]
         first = self._read_unix_char(0.02)
         if first is None:
             return Key("escape")
+        if first == "":
+            return Key("quit")
         chars.append(first)
         if first not in {"[", "O"}:
             return key_from_ansi_escape("".join(chars))
@@ -202,6 +233,8 @@ class KeyReader:
             char = self._read_unix_char(0.02)
             if char is None:
                 break
+            if char == "":
+                return Key("quit")
             chars.append(char)
             if first == "O" or char.isalpha() or char == "~":
                 break

@@ -150,6 +150,61 @@ The `main` GitHub ruleset requires exactly one status check, **`CI`**
 (GitHub Actions). Do not require the diagnostic jobs individually. Keep the
 job name stable, since GitHub matches required check contexts by exact name.
 
+## Managed GWay Remote deployment (gway-001 only)
+
+The canonical installer is `deploy.sh`, backed by `ansible/playbook.yml`
+and the `aeon_mud` Ansible role. This is an opt-in, local-only CLI deployment,
+never a Telnet connection or a systemd service. It requires Python 3.10+,
+Ansible Core, Git, the installation user `arthe`, and a machine whose
+verified hostname is `gway-001`. All other nodes fail closed.
+
+From an exact, clean source checkout:
+
+```sh
+sh ./deploy.sh --expected-sha "$(git rev-parse HEAD)"
+```
+
+GWay Remote uses this command only after its own exact-main-SHA, CI and
+per-node deployment authorization checks. The owner installer independently
+verifies source SHA and a clean tracked tree, assembles a dependency-free
+zipapp, checks its `--help`, and atomically activates
+`~/.local/share/aeon-mud/current` with the last release in `previous`.
+The managed commands are `~/.local/bin/aeon-mud`,
+`~/.local/bin/aeon-machine` and `~/.local/bin/aeon-puppet`. They are
+owner-managed symlinks to the same pinned zipapp, which dispatches according
+to the command name. Existing unrelated executables or symlinks are never
+overwritten. The installer verifies all three entrypoints and rolls back
+newly created operator links if activation fails. Release evidence is a full-SHA directory, verified
+through the active executable link, not an attempt journal. Running the
+same SHA is idempotent. No root privileges, daemon, external credentials,
+auto-login, system service, or SSH management are introduced.
+
+### One-time legacy venv adoption
+
+On gway-001 the owner Ansible role explicitly allows a one-time adoption
+only if `~/.local/bin/aeon-mud` is exactly a symlink to
+`~/.local/share/aeon-mud/venv/bin/aeon-mud`, owned by the same user and
+containing a regular executable. It does not adopt unrelated commands, symlink
+chains, or missing targets. The installer checks the exact authorized SHA and
+the new CLI before switching. It keeps the virtual environment unchanged and
+preserves `~/.local/share/aeon-mud/legacy-entry` as the rollback pointer.
+A failed activation restores the original command. Repeating installation of
+an already-managed release is idempotent.
+
+To manually restore the legacy command after a successful migration (only
+after stopping CLI sessions and inspecting the links):
+
+```sh
+test "$(readlink "$HOME/.local/share/aeon-mud/legacy-entry")" = "$HOME/.local/share/aeon-mud/venv/bin/aeon-mud"
+ln -s "$HOME/.local/share/aeon-mud/venv/bin/aeon-mud" "$HOME/.local/bin/.aeon-mud-rollback"
+mv -Tf "$HOME/.local/bin/.aeon-mud-rollback" "$HOME/.local/bin/aeon-mud"
+```
+
+The repository and Ansible role are designed for gway-001 by default.
+Other fleet nodes remain unapproved; adding a node requires an explicit
+separate policy change and acceptance. A merged PR alone does not imply
+installation on the appliance.
+
 ## Tests
 
 The project uses standard-library `unittest` without additional test
@@ -280,8 +335,18 @@ On Windows, passwords are **reversibly encrypted with Windows DPAPI** in the
 existing `secrets.json` file, keyed by server hostname, port and character.
 Only character names (not passwords) appear in `profiles.json`. DPAPI
 decryption is tied to the current Windows user/machine, so copying files to
-another computer will not automatically recover credentials. On other
-platforms the password is prompted each time rather than saved insecurely.
+another computer will not automatically recover credentials.
+
+On Linux/macOS, the client uses Fernet encryption from the Python
+`cryptography` package to persist each character's password under
+`~/.aeon-mud/client/secrets.json`. The separate `secrets.key` and ciphertext
+file are created with mode 0600, under an owner-only (0700) directory.
+The key resides in the same Unix account: this protects against accidental
+disclosure or copying only `secrets.json`, **not** account compromise.
+The key must be backed up together with the encrypted secrets if migration
+is intended. The installed gway-001 Ansible role verifies `cryptography`
+is present. With no encryption backend available, character passwords are
+prompted each time rather than saved in plaintext.
 
 To replace or clear one character's saved password without affecting other
 characters, use:
@@ -292,7 +357,7 @@ characters, use:
 ```
 
 Omit `--password` to enter a replacement without exposing it in PowerShell
-history. After clearing, the next `--login Merlin` prompts again.
+history. After clearing, the next `--login Merlin` prompts again. The same `secret\nset/clear` commands work on Unix using `aeon-mud secret ...`.
 
 The login command is redacted from command history and transcripts, but
 **Telnet itself is unencrypted**: the server, network intermediaries, or
@@ -317,17 +382,87 @@ clears **only the active composer**; the other draft stays untouched.
 - `Ctrl+Up` / `Ctrl+Down`: command history
 - `Ctrl+N`: insert a newline in the wrapped input composer
 - `Ctrl+V`: guarded paste into the active composer (multi-line confirmation retained)
-- `/log [file]`: start logging to `output.log` or to the named file
-- `/watch pattern color`: colorize messages that start with `pattern`; `*` is a wildcard
-- `/save file` / `/load [file]`: save and restore session profile settings
+- `//log [file]`: start logging to `output.log` or to the named file
+- `//watch PATTERN [--color COLOR] [--sound [MOTIF.]SOUND] [--lcd LABEL] [--cooldown SECONDS] [--search] [--re] [--email [bastion:ADDRESS]]`: highlight matching output and optionally deliver a local sound/LCD alert. Matches start at column 1 by default; `--search` searches anywhere in each line, `--re` treats PATTERN as a Python regex, and both flags can be combined. Without `--re`, `*` matches any text. Color defaults to yellow and sound cooldown to 5 seconds. Use `//watch list` to inspect rules.
+- `//unwatch`: disable highlighting without deleting saved rules; `//unwatch PATTERN` removes one rule. A new `//watch` re-enables highlighting.
+- `//help`: list all client-side slash commands
+- `//save file` / `//load [file]`: save and restore session profile settings
 - `Ctrl+]`: quit
 - `F2`: show log path
 - `F3`: repeat last command
 - `F4`: jump to bottom
 - `F5`: show key help
 
-Local slash commands are handled by the client and are not sent to the MUD.
-Logging is opt-in; the client does not write session logs unless `/log` is used.
+Local commands start with `//` and are never forwarded to the MUD, including unknown `//` commands. Single-slash (`/`) input is sent to the server as normal. Watch rules and their enabled state are saved automatically in `realm_watches.json` per normalized `host:port`, shared by all character profiles connecting to that endpoint.
+Logging is opt-in; the client does not write session logs unless `//log` is used.
+
+### Watch events and gway-001 actions
+
+The client produces structured, versioned `mud.watch.matched` events from **complete received server lines**, never from terminal redraws or local `[client]` confirmations. A bounded, asynchronous queue (128 pending events) isolates the MUD reader from external notification playback; drops are counted and recent delivery receipts are kept in memory. Each rule is scoped to the normalized realm host and port, saved to `realm_watches.json` and included in `//save` session profiles. Watches without actions continue to highlight exactly as before.
+
+Examples to enter inside an aeon-mud session:
+
+```text
+//watch "You have mail" --color cyan --sound email
+//watch "A dragon appears" --search --sound github.warning --lcd "DRAGON ALERT" --cooldown 30
+//watch "^You (have|received) mail" --re --sound email
+//watch "dragon.*attacks" --re --search --sound warning
+//watch "Your character is sleeping" --sound notice
+//watch "You receive [item] from [sender]." --email
+//watch "^(?P<actor>\\w+) deals (\\d+) damage" --re --email
+//watch list
+//unwatch "A dragon appears"
+```
+
+`--sound notice` invokes the installed owner-level `gway-lcd-sound sound play notice`; `--sound github.warning` invokes `gway-lcd-sound sound play warning --motif github`. A motif is optional. The motif and sound names are validated as single identifiers (letters/digits/underscore/hyphen) and are **never** interpolated into a shell. The local command must be available in the session user's `PATH`; no action is sent to a remote machine or given privileged access. Motifs and sounds are validated by the installed sound provider at playback time.
+
+`--lcd "DRAGON ALERT"` shows a 15-second overlay with `MUD WATCH` on line 1 and the label shortened to 16 characters on line 2. Actions are dispatched only through the installed `gway-lcd-sound` user CLI, not direct I²C access. If the provider is missing or fails, the MUD stays connected; failures are reflected in bounded in-memory receipts.
+
+By default `//watch dragon` matches `dragon attacks` but not `A dragon attacks`. Add `--search` to find `dragon` anywhere in the line. Add `--re` to interpret regex constructs such as `^`, `.*`, and `(a|b)` rather than the default literal-with-`*` wildcard matching. `--re --search` is supported. These modes affect both color highlighting and sound/LCD event emission. Previously saved watch rules without these flags use the new anchored default; add `--search` to retain their former anywhere-in-line behavior.
+
+### Structured watch captures and offline email notification
+
+Without `--re`, `*` is a wildcard, but three consecutive asterisks (`***`) match three literal asterisks instead of every line. For explicit literal asterisks in other patterns, escape them as `\*` (e.g., `"\*\*\*"`); use `--re` for regex quantifiers. Each `[sigil]` identifier (letters, digits and underscores, starting with a letter or underscore) captures the corresponding variable text. For example, `//watch "You receive [item] from [sender]." --email` produces `captures.named.item` and `captures.named.sender`. A capture at the end of the pattern consumes the remaining line. Existing `*` wildcards still work, but do not capture values. Duplicate sigil names are rejected. A sigil capture takes precedence over a literal square-bracket phrase that matches the sigil grammar; to match brackets literally, use `--re` and escape them.
+
+With `--re`, Python regular-expression groups are used **instead of sigils**. Numbered captures are in `captures.groups` and named regex groups additionally appear in `captures.named`. Every event contains `schema`, `event_id`, `timestamp`, `realm`, `character`, `pattern`, `message`, and `captures`. All fields are bounded to the existing logical-line length; secret login commands remain excluded.
+
+A bare `--email` uses the existing offline SMTP configuration. To use the Bastion relay instead, specify a fixed recipient:
+
+```text
+//watch "You receive [item]" --email bastion:alerts@example.org
+```
+
+Bastion delivery uses the existing GWay Mail v1 mutual-TLS API. Provision a dedicated client identity and private HTTPS route separately; its certificate policy on Bastion must allow the exact recipient and the `notification` purpose. Configure the launching process with `AEON_BASTION_MAIL_ORIGIN` (HTTPS origin only), `AEON_BASTION_MAIL_CA`, `AEON_BASTION_MAIL_CERT` and `AEON_BASTION_MAIL_KEY` (local file paths). No SMTP credentials are required, no redirects or proxies are followed, and there is no fallback to SMTP or automatic resend after an uncertain result. The existing session rate limits apply. The destination is literal, never expanded from captures. Watch exports include the destination but never the local TLS settings or private key. A missing or rejected Bastion delivery is recorded as a failed email action; relay acceptance is not mailbox delivery.
+
+For direct SMTP, `--email` is a flag, not an email address. Delivery settings are **offline configuration**, not commands to enter in a MUD session. Configure an authenticated, TLS-only SMTP relay in your normal Bash or PowerShell terminal (replace the example values):
+
+```bash
+aeon-mud notify email configure --smtp-host smtp.example.org --smtp-port 465 --tls ssl --from mud@example.org --to alerts@example.org --username mud-user --password-env MUD_SMTP_PASSWORD
+aeon-mud notify email show
+aeon-mud notify email disable
+```
+
+The client saves recipients and SMTP routing to `~/.aeon-mud/client/notify_email.json` on Unix (under its private configuration directory) and does not store the SMTP password there. Set the value of the named password environment variable in the process **launching** aeon-mud; avoid putting credentials in shell history. For servers without SMTP authentication, omit `--username` and `--password-env`. Use `--tls starttls` and the appropriate port when your relay requires STARTTLS. The command performs no test send; delivery occurs only after an enabled `--email` watch matches a completed server line. The email body is JSON with structured capture values; untrusted text is not used for mail headers. Notifications are capped at one email per minute and ten per hour per client session, in addition to each rule's cooldown. Sending failures are isolated from the MUD connection.
+
+`--cooldown` is per realm and pattern (0–86400 seconds). The default 5-second interval prevents rapid duplicate alerts; `--cooldown 0` permits every matching completed line. Disabling watches with `//unwatch` also disables future event creation while keeping rules. Untrusted server text is **not** passed to the shell. This implementation provides local asynchronous sound/LCD actions and opt-in TLS SMTP email delivery. External webhook publishing is not enabled.
+
+
+### Portable realm watch files
+
+Realm watches can be transferred between computers without copying private credentials, SMTP configuration, or the rest of the client profile:
+
+```bash
+aeon-mud realm export realm-watches.json
+aeon-mud realm export one-realm.json --realm mud.example:4000
+aeon-mud realm import realm-watches.json
+aeon-mud realm import realm-watches.json --replace
+```
+
+Export creates a **versioned JSON file**, containing the enabled state and saved watch rules for all realms by default. `--realm HOST:PORT` restricts export to a specific normalized endpoint. Export refuses to overwrite an existing file.
+
+Import validates the entire file (patterns, sigils, regexes, notification flags, colors and limits) before writing anything. By default it **merges** imported endpoints into the local realm store, replacing only corresponding endpoint entries and preserving unrelated realms. `--replace` replaces the complete local realm-watch collection. The import is atomic and does not require that email, LCD, or sound be installed.
+
+Imported rules retain `--email`, `--sound` and `--lcd` actions. On systems without `gway-lcd-sound`, sound/LCD actions silently do nothing; email without enabled local SMTP configuration or its required password environment variable also silently does nothing. Pattern matching, highlighting, captures and other actions continue to work. When providers are configured later, the saved actions become effective without re-importing. Neither the SMTP settings nor passwords are exported, so configure email separately on the destination.
 
 ## Transport Notes
 
@@ -412,3 +547,527 @@ fallback and see the actual handshake/certificate failure. A public-host
 plaintext confirmation is requested **only if plaintext is selected**, after
 an unsuccessful eligible TLS probe. Do not enter credentials if an unexpected
 plaintext connection is reported.
+### Text log lifecycle
+
+Only one text log destination is active in a session. `//log FILE` appends to
+the file and is idempotent when the same file is already selected. To change
+destinations, use `//log --switch OTHERFILE`.
+
+- `//log --persist` enables persistence on the existing active log;
+  `//log FILE --persist` also works when starting a new log.
+- `//log --status` prints the current destination and persistence status.
+- `//log --stop` or `//log --off` stops logging and cancels persistence.
+  An optional filename must match the currently active log.
+
+Persistent text logs resume automatically on subsequent launches of the same
+saved profile, appending to the configured file. Nonpersistent text logging
+remains session-only. Runtime reconnects retain the active log.
+
+### Local Puppet command bridge (Unix)
+
+Start a character session with `aeon-mud connect PROFILE --login Hero`, and
+enter `//puppet on` after logging in to enable its local Unix-domain socket.
+The `aeon-puppet` command (installed via the Python console scripts) sends
+single-line commands to the active character session:
+
+```sh
+aeon-puppet Hero look
+aeon-puppet --prefix 'say ' Hero Hello everyone
+printf 'look\\nnorth\\n' | aeon-puppet Hero
+```
+
+`//puppet off` disables the bridge and removes its socket. Normal session
+shutdown does the same. Only one active socket is allowed for a character,
+and the socket directory and socket are owner-restricted. The feature is
+explicitly opt-in, Unix-only, and uses the existing session connection
+rather than logging in again. Commands are only accepted while connected.
+A successful acknowledgement means the command was handed to the Telnet
+transport, **not** that the MUD accepted or executed it. A timeout after
+dispatch means the delivery outcome is unknown; avoid automatic retries.
+
+
+### Puppet observations and action cursors
+
+Each externally dispatched Puppet command batch receives an action ID and a
+monotonic session cursor. The receive stream is correlated by **arrival order**,
+not by assuming that every message is a response to a particular command.
+
+```sh
+aeon-puppet Hero look --capture
+aeon-puppet Hero --read-last
+aeon-puppet Hero --read ACTION_ID
+aeon-puppet Hero --read ACTION_ID --wait 3 --until-idle 0.5
+aeon-puppet Hero --read ACTION_ID --until-next-action
+aeon-puppet Hero --read-last --follow
+aeon-puppet Hero --read-last --json
+aeon-puppet Hero --after-cursor 132 --json
+```
+
+`--read-last` always resolves the most recent accepted action for this
+character. Repeated reads are snapshots from that same action; use
+`--after-cursor` to consume only new events. `--follow` polls for new
+events until interrupted. `--wait` sets a bounded observation deadline,
+and `--until-idle` can end the wait after a quiet interval. An idle gap
+does not guarantee the server has finished responding.
+
+The local socket protocol also accepts `op=send`, `op=read`,
+`op=read_last`, and `op=subscribe`. `PuppetClient` exposes the same
+commands through Python, including `send`, `read`, and `follow`.
+
+A bounded in-memory event journal runs even with `//log` disabled. When
+logging is enabled, an owner-only JSONL journal in the client configuration
+directory retains action metadata, event cursors, session IDs, and the
+corresponding log destination across fresh client sessions and
+`//log --switch`. The durable journal is size-bounded, older cursors can
+expire, and secret input is redacted. Correlated received messages may be
+unsolicited MUD output and are not proof of command causality.
+
+
+### One-shot text triggers
+
+A trigger matches **complete incoming server lines** using the same anchored
+pattern language as `//watch` (including `[sigil]`, `***` for three
+literal asterisks, `--search`, and `--re`). Unlike watches, it dispatches
+one or more MUD commands **once** and then becomes spent.
+
+```text
+//trigger "You receive [amount] gold from [sender]" --send "thank [sender]" --name gifts
+//trigger --re "([A-Za-z]+) offers (\d+) coins" --send "thank {1}" --search
+//trigger "The gate opens" --send "north" --delay 500ms --persist
+//trigger "You enter the tavern" --send "look" --send "list" --once-per-session --persist
+//trigger "A guard asks your name" --send "say Hero" --dry-run
+//trigger --list
+//trigger --status gifts
+//trigger --test gifts "You receive 25 gold from Gandalf"
+//trigger --off gifts
+//trigger --on gifts
+//trigger --rearm gifts
+//trigger --remove gifts
+//trigger --pause-all
+//trigger --resume-all
+//trigger --clear
+```
+
+In plain patterns, `[sigil]` captures a named value. Response templates may
+use `[sigil]` or `{sigil}`; regex responses additionally support numbered
+`{1}`, `{2}`, etc. `{0}` is the complete match. Substitution runs only
+once, so captured text cannot inject new placeholders or local `//` commands.
+Rules match from the beginning unless `--search` is supplied.
+
+Triggers are scoped to `host:port + character`. `--persist` writes the
+definition and **spent state** to an owner-only settings file. `--once-per-session`
+rearms when the client starts a fresh character session, **not** when a
+network connection is reestablished. `--dry-run` consumes the first match
+and records the expanded response without sending anything. `--test` only
+previews. Named and numbered IDs work with lifecycle management commands.
+
+The receive thread only reserves actions; a foreground dispatch queue sends
+commands through the normal session controller, with existing paste pacing.
+A one-shot is reserved before dispatch and is never automatically retried
+after ambiguous send failures or a reconnect. `--pause-all` cancels pending
+sends without rearming rules. The session event journal records
+`origin=trigger`, the trigger ID/name, captures, and an action ID, so
+`aeon-puppet CHARACTER --read-last` can observe the output after a trigger
+when Puppet is enabled. A MUD's unsolicited output may still be interleaved.
+
+### Human-paced Puppet and trigger reactions
+
+Direct `aeon-puppet Hero look` calls now wait a short, randomized interval
+before their first command. Use `aeon-puppet --immediate Hero look`
+to bypass that automatic delay. The Python client also supports
+`PuppetClient("Hero").send("look", immediate=True)`.
+
+One-shot triggers similarly wait for a randomized reaction interval based
+on the **actual text matched** by the pattern (the regex match's group 0,
+not the entire received line if `--search` is in use). A base 150 ms
+reaction plus random 0–300 ms jitter and 15–25 ms per matched character is
+capped at 3 seconds. The value is sampled once per action and recorded in
+the trigger receipt as `reaction_delay_ms`, along with `matched_length`.
+A user-supplied `//trigger ... --delay 500ms` is added to that reaction
+delay. `//trigger ... --immediate` bypasses only the automatic reaction,
+not an explicit `--delay`. After the first command, multi-command batches
+retain their original paste pacing; the reaction is not resampled.
+
+### Declarative state machines (Stage 1 — validation and offline simulation)
+
+Machine definitions are versioned, strict YAML documents. This stage is **read-only**
+in the live client: machines can be validated but **cannot yet be started against
+a live MUD**. The pure interpreter is available to Python tests and tools.
+
+```sh
+aeon-machine validate examples/merchant.machine.yaml
+python -m aeon_mud.machines validate examples/merchant.machine.yaml
+```
+
+Inside an existing aeon-mud session:
+
+```text
+//machine validate examples/merchant.machine.yaml
+```
+
+The example defines an idle → awaiting_price → purchasing/completed or
+leaving/failed merchant flow. State-local transitions reuse the existing
+watch pattern grammar, including `[captures]` and optional `re: true` or
+`search: true`. Guards support a restricted expression subset:
+literals, named values, comparisons, boolean `and/or/not`, and explicit
+`int/float/str` conversions. Python eval, file access, shell actions,
+arbitrary calls, attribute access, and recursive YAML aliases are rejected.
+Actions are limited to `send`, `notify`, and `set`; the Stage 1 engine
+**returns** intended effects and does not perform network I/O.
+
+Timeouts are explicit events at this stage, not timers. Real session timers,
+stateful command dispatch, persistent instance state, Puppet action IDs,
+offline transcript replay, hierarchical states and submachines will follow in
+subsequent PRs under the GitHub state-machine epic.
+
+
+### Live machine bridge (Stage 2 — in-memory execution)
+
+After validating a definition, the client can load and start it explicitly
+against a character session. The receiver only recognizes **complete incoming
+server lines**; it never feeds local `[client]` confirmations, sent commands,
+or terminal-rendering artifacts into the state machine.
+
+```text
+//machine validate examples/merchant.machine.yaml
+//machine load examples/merchant.machine.yaml
+//machine list
+//machine start merchant
+//machine start merchant --observe
+//machine start merchant --immediate
+//machine status
+//machine status sm-INSTANCE
+//machine inspect sm-INSTANCE
+//machine trace sm-INSTANCE
+//machine pause sm-INSTANCE
+//machine step sm-INSTANCE
+//machine resume sm-INSTANCE
+//machine stop sm-INSTANCE
+```
+
+With `//puppet on` enabled in `aeon-mud connect PROFILE --login Hero`,
+the owner-only local socket also accepts machine operations:
+
+```sh
+aeon-machine Hero load examples/merchant.machine.yaml
+aeon-machine Hero start merchant --immediate
+aeon-machine Hero status
+aeon-machine Hero trace sm-INSTANCE
+aeon-puppet Hero --read-last
+```
+
+One machine per character may send commands; additional instances can observe
+with `--observe`, producing decisions/receipts without outbound actions.
+Machine transitions use the same [sigil], regex, and `--search` syntax as
+watches/triggers, but only transitions in the current state are active.
+Each transition includes its source journal cursor and a bounded receipt;
+actual sends create `origin=machine` Puppet actions with the instance ID,
+transition ID, captures, and source sequence. Existing randomized reactions
+and paste pacing remain in effect. State timeout clocks begin only after
+the pending action batch finishes.
+
+Only the **foreground session loop** sends machine commands. A paused machine
+does not dispatch; `step` allows one pending send while paused. Disconnects
+and ambiguous sends terminate automatic progress with `recovery_required`;
+neither a reconnect nor `resume` silently replays effects. `stop` cancels
+remaining scheduled sends but cannot undo commands already transmitted.
+Machines require explicit `start`. Write-capable machines require `--login`;
+validation and observation-only runs do not.
+
+**Current boundary:** definitions and machine instances are in memory only;
+a client restart loses running state. Durable checkpoints, operator-directed
+recovery, independent shared action scheduling, offline event replay,
+hierarchical states, and submachines remain subsequent stages of issue #53.
+
+
+### Unified action scheduler (Stage 3)
+
+Puppet, `//trigger` and `//machine` now share a **single bounded
+foreground action queue per live MUD session**. Reaction delays are sampled
+once by the action producer, and subsequent commands in the batch respect
+the session's existing paste pacing without blocking the UI thread.
+
+- The scheduler selects the next ready action across all three origins.
+  Delayed actions cannot starve ready actions, and a long multi-command
+  batch yields between commands.
+- Each action is journaled at dispatch with `origin=puppet|trigger|machine`
+  and its source metadata; the same `aeon-puppet --read ACTION_ID` and
+  `--read-last` interfaces observe results from every origin.
+- Puppet's synchronous socket acknowledgment, trigger's persistent
+  one-shot/spent semantics, machine state/trace/step controls, `--immediate`
+  and `--delay` are preserved.
+- Pending batches are cancelled on explicit stop, trigger pause, Puppet
+  disable, or disconnect. A command that may already have been sent is
+  classified `outcome_unknown` and is **never replayed automatically**.
+- Outgoing commands always call the session controller's MUD send path;
+  local `//` commands are never executed from automated trigger/machine
+  templates. There is no new listener, token, service, or network transport.
+
+This consolidates **in-memory** scheduling and receipts, not durable
+machine checkpoint/restart recovery: that work is Stage 4 of issue #53.
+
+
+### Durable machine checkpoints and explicit recovery (Stage 4)
+
+A live `--login CHARACTER` session opens a **per-realm/per-character**,
+owner-only machine store in `~/.aeon-mud/client/machine-runs/`.
+The machine ledger (`.jsonl`) is append-only, checksummed, fsynced before
+machine dispatch, and bounded to 16 MiB. The companion `.json` checkpoint
+is atomically replaced and can be reconstructed from the valid ledger.
+An OS file lock prevents two client processes from advancing the same scope.
+
+Each state transition is recorded **before** entering the shared action
+scheduler; the foreground scheduler records another durable
+`dispatch_attempt` checkpoint before **every** MUD command, followed by
+`dispatch_result`. A crash between those two records cannot establish
+whether a command reached the MUD: it is reported as uncertain, never
+automatically retried. A torn final ledger append is repaired using its last
+verified prefix; corruption in a complete entry causes a fail-closed error.
+
+After restart, previously running instances appear as
+`recovery_required`. Restarting the client or reconnecting **does not**
+reissue commands or resume machine timers. Inspect the journal, log and MUD
+state before selecting one of the explicit operator resolutions:
+
+```text
+//machine status
+//machine inspect sm-INSTANCE
+//machine trace sm-INSTANCE
+//machine recover sm-INSTANCE skip
+//machine recover sm-INSTANCE abort
+//machine recover sm-INSTANCE retry --send "list"
+//machine recover sm-INSTANCE retry --accept-duplicate-risk --send "list"
+```
+
+Use `skip` only after confirming externally that the effect was already
+performed (or intentionally discarded): it resumes the current state without
+replaying the old batch. `abort` stops the instance permanently. A
+`retry` requires specifying **every original command** verbatim; its SHA-256
+digest must match the reserved batch. If delivery may have occurred, explicit
+`--accept-duplicate-risk` is mandatory. A missing/changed YAML definition,
+or redacted/truncated state needed for safe resumption, prevents resume/retry:
+restore the original definition for inspection or abort the instance.
+
+The same operations are available through the existing owner-only socket:
+
+```sh
+aeon-machine Hero status
+aeon-machine Hero inspect sm-INSTANCE
+aeon-machine Hero recover sm-INSTANCE skip
+aeon-machine Hero recover sm-INSTANCE retry --accept-duplicate-risk --send "list"
+```
+
+Machine checkpoints omit plaintext command bodies, retain command hashes,
+mask secret-named variables/captures, and do not retain whole matched server
+lines. Machine-origin Puppet actions carry digests instead of raw commands;
+source event cursors and action IDs remain available. Existing **plaintext
+MUD transcripts** deliberately continue to record sent/received gameplay
+text, and may contain game-provided sensitive content; use encrypted/off
+logging if that is unacceptable.
+
+**Boundaries:** the durable store protects machine instances and their
+recovery decisions, not the game server's state. It does not imply
+exactly-once execution at the MUD. The store stops dispatching when
+permissions/integrity/disk limits prevent safe commits. Offline replay,
+hierarchical machines and submachines remain future stages of issue #53.
+
+
+### Offline state-machine replay and Mermaid (Stage 5)
+
+Reconstruct machine decisions from **recorded** Puppet journal or plain JSONL
+transcript events. A replay is completely offline: no live session, Puppet
+socket, shared action scheduler, MUD command, checkpoint update, or new machine
+instance is involved. Its reported command hashes represent **proposed**
+effects, not proof that the historical client sent them.
+
+```sh
+aeon-machine replay examples/merchant.machine.yaml examples/merchant.replay.jsonl
+aeon-machine replay examples/merchant.machine.yaml examples/merchant.replay.jsonl --diagram
+aeon-machine diagram examples/merchant.machine.yaml
+aeon-machine diagram examples/merchant.machine.yaml examples/merchant.replay.jsonl
+```
+
+Inside the client, `//machine replay MACHINE.yaml EVENTS.jsonl` returns a
+bounded read-only summary. If exactly one definition is already loaded, use
+the shorter `//machine replay EVENTS.jsonl`. Append `--diagram` to
+print Mermaid source showing reached states and visited transitions.
+
+Replays use the **existing machine compiler and interpreter**: the same
+`[sigils]`, regex captures, guards, ordered transitions and on-enter
+actions. The output includes a deterministic state/transition trace and
+original `session_id` and `seq` cursors from the JSONL source.
+The default JSON output masks secret-named variables, suppresses whole
+matched lines, and hashes proposed command bodies. Offline replay never
+uses current live machine state or performs MUD writes.
+
+Source formats and accuracy:
+
+- **Structured JSONL**: `kind=event` + `direction=recv` and `text`, or
+  plain JSONL transcript `direction/text`. Outgoing actions and local
+  `[client]` confirmations are skipped; a fragmented logical line
+  remains fragmented until its terminating newline arrives. Invalid,
+  out-of-order or oversized records fail closed.
+- **Explicit timeout records**: `{"kind":"timeout","seq":N,"session_id":"...", "event":"timeout"}`
+  allow deterministic testing of timeout transitions. Wall-clock gaps in
+  historical logs **do not invent timeouts**: actual command dispatch,
+  pacing, and timeout-start moments are not reliably reconstructible from
+  raw received text alone.
+- **Plain text logs**: accept only when explicitly requested with
+  `--format text`, and the result is marked `approximate: true` because
+  textual `> ` prefixes and client messages can be indistinguishable
+  from actual server text. Prefer structured journals for acceptance.
+- **Session boundaries**: never join fragments across sessions and never
+  advance a running machine into a subsequent session without operator
+  recovery. Encrypted DPAPI files require explicit offline decryption
+  outside the replay engine.
+
+A sample recorded fixture is included at
+`examples/merchant.replay.jsonl`. The default input cap is 8 MiB and
+50,000 records, with up to 1,024 transitions. The Mermaid output uses
+machine state identifiers rather than inserting untrusted match-pattern
+text, highlights visited edges by count, and highlights the final state.
+
+**Stage 5 is for deterministic analysis, not live acceptance.**
+Hierarchical states, reusable submachines, and final live/deploy acceptance
+are tracked separately in issue #53.
+
+
+### Hierarchical machines and reusable submachines (Stage 6)
+
+The v1 YAML schema remains backward compatible and optionally supports
+parent-state transitions, global transitions, controlled system events,
+scoped submachine calls and bounded timeout retries:
+
+```yaml
+name: expedition
+version: 1
+initial: idle
+variables: {item: sword, price: "0"}
+states:
+  idle:
+    transitions:
+      - match: "Welcome to my shop"
+        call: quote
+        return_to: reviewing
+        with: {item: "{item}"}
+        export: {price: price}
+  common:
+    transitions:
+      - match: "A guard warns [warning]"
+        goto: leaving
+  reviewing:
+    parent: common
+    transitions:
+      - match: "Confirm purchase"
+        goto: leaving
+  leaving: {final: true}
+  dead: {final: true}
+  offline: {final: true}
+  stopped: {final: true}
+global_transitions:
+  - match: "You are dead"
+    goto: dead
+events:
+  death: {goto: dead}
+  disconnect: {goto: offline}
+  stop: {goto: stopped}
+submachines:
+  quote:
+    initial: waiting
+    variables: {item: "", price: "0"}
+    states:
+      waiting:
+        timeout: 2s
+        retry: {max: 2, backoff: 1s}
+        on_timeout: {goto: failed}
+        transitions:
+          - match: "The [item] costs [price] coins"
+            goto: done
+      done: {final: true}
+      failed: {final: true}
+```
+
+See `examples/expedition.machine.yaml` for a complete executable fixture.
+Child-state transitions take precedence over inherited parent transitions;
+global matchers are evaluated last. A global transition abandons any nested
+submachine stack. `call` requires a named `return_to` state and passes
+only declared local inputs. When a submachine reaches a final state, it
+joins its caller through the declared return path; only explicitly exported
+variables escape the local scope. The call stack has a maximum depth of
+four, including recursive calls.
+
+Per-state `retry` applies only to explicit timeout events. There can be
+at most three automatic retries with a bounded backoff of 0–60 seconds.
+Repeating `on_enter` actions that send MUD commands is rejected by default;
+an author must explicitly opt in with `allow_repeat_send: true` and accept
+that a non-idempotent command could execute more than once. A disconnected
+or ambiguously delivered command **never** triggers an automatic retry.
+
+System `disconnect` and `stop` handlers cannot send MUD commands. Session
+disconnect still forces `recovery_required` and an operator decision;
+a stop ends the instance. To signal a death event explicitly, pause the
+instance first and run `//machine signal ID death` (no outbound commands).
+
+Operator and observation commands:
+
+```text
+//machine diagnose
+//machine diagnose sm-INSTANCE
+//machine pause sm-INSTANCE
+//machine set sm-INSTANCE max_price 100
+//machine signal sm-INSTANCE death
+//machine resume sm-INSTANCE
+```
+
+`diagnose` reports a bounded, redacted hierarchy, active submachine stack,
+retry budget, timeout and latest receipt. `set` changes an existing variable
+only while paused without pending sends, persists an audit receipt, and does
+not automatically dispatch actions. The same commands are exposed through
+`aeon-machine CHARACTER diagnose|set|signal ...` over the owner-only
+Puppet socket. State-machine stack and retry counters are included in the
+durable recovery ledger; recovery never silently resumes a nested machine.
+
+**Safety boundary:** advanced machines are opt-in and disabled by default
+until explicitly loaded/started; no new network service or shell execution.
+
+### Local Evennia lab
+
+Use a dedicated loopback-only game rather than an existing realm for watch and
+client testing. The local manager targets Linux (including WSL); it needs
+Python 3.12+ for the Evennia virtual environment. It needs no sudo, Docker,
+public listener or global Python install. [Evennia service controls](https://www.evennia.com/docs/latest/Setup/Running-Evennia.html)
+
+From a checkout (or use the installed `aeon-evennia` equivalent):
+
+```sh
+python scripts/evennia-local.py deploy
+python scripts/evennia-local.py admin --username LabAdmin
+python scripts/evennia-local.py start
+aeon-mud connect evennia-local --login LabAdmin
+python scripts/evennia-local.py status
+python scripts/evennia-local.py stop
+```
+
+`deploy` initializes and migrates the pinned Evennia 6.1.0 game in a private
+user directory; it never starts it. The default local Telnet port is 4400, with
+a separate loopback control port 4401. `--root PATH` (before the subcommand)
+selects another private directory. Give concurrent labs distinct ports and
+profile names. The manager refuses unrecognized or partly initialized
+directories instead of wiping them. `show` prints nonsecret settings;
+`configure --name NAME --port PORT --amp-port PORT` changes a stopped
+lab. `restart` uses the lab's own verified service.
+
+`admin` requires the lab to be stopped. It creates the initial administrator
+or rotates that same account's password; it will not promote a normal account.
+The password is entered without echo, sent to the management process through
+stdin, and saved through Aeon MUD's existing encrypted, endpoint-bound
+credential store. Existing unrelated profiles are left alone. The named
+profile uses plaintext Telnet **only on 127.0.0.1**. Use the explicit
+`--login LabAdmin` form so the client sends the credential without writing it
+to command history or a transcript.
+
+For a watch acceptance, use `//watch "MATCH FROM TEST SERVER" --remote
+"Distinct message shown on Android"` on one synthetic realm. Confirm the queued
+event, Watchtower receipt, and the **distinct configured message**, not the
+matched line, on the chosen Android device. This script does not change GWay
+publisher grants or Android push configuration.

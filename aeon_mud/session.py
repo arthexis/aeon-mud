@@ -22,6 +22,10 @@ from .input import KeyReader, fast_page_scroll_amount
 from .terminal import MudUi
 from .commands import *
 from .transcript import Transcript
+from .triggers import TriggerEngine
+from .puppet_journal import PuppetJournal
+from .action_scheduler import ActionScheduler
+from .machine_bridge import MachineBridge
 
 def prompt_yes_no(
     message: str,
@@ -155,6 +159,12 @@ class SessionController:
         self.ui = ui
         self.password = password
         self.character_login: tuple[str, str] | None = None
+        self.puppet = None
+        self.triggers = None
+        self.machines = None
+        self.scheduler = None
+        self.trigger_login_sent = False
+        self.trigger_ready = True
         self.tail = ""
         self.sent_username = False
         self.sent_password = False
@@ -214,6 +224,9 @@ class SessionController:
             self.tail = ""
             self.sent_username = False
             self.sent_password = False
+            if self.character_login is not None:
+                self.trigger_login_sent = False
+                self.trigger_ready = False
             self.last_io = time.monotonic()
             self.last_keepalive = 0.0
             old_ready = self.ready_for_commands
@@ -230,21 +243,48 @@ class SessionController:
             old_transport = self.transport
             self.transport = None
             self.codec = None
+            if self.character_login is not None:
+                self.trigger_login_sent = False
+                self.trigger_ready = False
             self.ready_for_commands.set()  # interrupt stale login waits
         if old_transport is not None:
             old_transport.close()
         self.ui.set_connected(False)
+        if self.triggers is not None:
+            self.triggers.on_disconnect()
+        if self.machines is not None:
+            try:
+                self.machines.on_disconnect()
+            except (OSError, ValueError) as exc:
+                self.ui.set_status(f"Machine persistence disabled: {exc}")
+        if self.puppet is not None:
+            self.puppet.on_disconnect()
         if message:
             self.ui.set_status(message)
         return True
 
     def close(self) -> None:
-        with self.lock:
-            self._closed = True
-            # Release pending login workers rather than waiting out their
-            # normal first-banner timeout after the session has been closed.
-            self.ready_for_commands.set()
-        self.mark_disconnected(None, "")
+        try:
+            if self.triggers is not None:
+                self.triggers.on_disconnect()
+            if self.machines is not None:
+                try:
+                    self.machines.on_disconnect()
+                except (OSError, ValueError) as exc:
+                    self.ui.set_status(f"Machine persistence disabled: {exc}")
+            if self.puppet is not None:
+                self.puppet.detach(self.transcript)
+                self.puppet.close()
+                self.puppet = None
+            with self.lock:
+                self._closed = True
+                # Release pending login workers rather than waiting out their
+                # normal first-banner timeout after the session has been closed.
+                self.ready_for_commands.set()
+            self.mark_disconnected(None, "")
+        finally:
+            if self.machines is not None:
+                self.machines.close()
 
     def send_raw(self, data: bytes, expected_transport: Transport | None = None) -> None:
         failed_transport: Transport | None = None
@@ -322,6 +362,8 @@ class SessionController:
             f"connect {character} {password}", secret=True, remember=False,
             expected_transport=expected_transport,
         )
+        with self.lock:
+            self.trigger_login_sent = True
         self.ui.set_status(f"Login command sent for {character}")
 
     def observe_output(self, text: str) -> None:
@@ -519,9 +561,18 @@ def receiver_loop(
             controller.mark_server_output()
             assert decoder is not None
             text = decoder.feed(output)
-            transcript.write("recv", text)
+            recorded = transcript.write("recv", text)
+            if text and controller.ui.status_message == "Waiting for server output ...":
+                controller.ui.set_status("")
             controller.ui.append_output(text)
             controller.observe_output(text)
+            if controller.character_login is not None and controller.trigger_login_sent:
+                controller.trigger_ready = True
+            if controller.triggers is not None and controller.trigger_ready:
+                controller.triggers.feed(text)
+            if controller.machines is not None and controller.trigger_ready:
+                controller.machines.feed(
+                    text, cursor=recorded.get("seq") if recorded is not None else None)
     if not stop.is_set():
         stop.set()
     controller.ui.set_connected(False)
@@ -533,6 +584,9 @@ def session_loop(
 ) -> None:
     if (profile.protocol == "plain" or profile.proxy_command) and not profile.allow_plaintext:
         raise SystemExit("Refusing plaintext Telnet until --allow-plaintext is set on the profile or command.")
+    # Keep a visible, flushed startup message before DNS/TLS or local setup.
+    # In particular the alternate screen is not entered until the UI is ready.
+    print(f"Connecting to {profile.host}:{profile.port} ({profile.protocol}) ...", flush=True)
     private_peer_required = False
     public_approval_given = False
     endpoint = f"{profile.host.rstrip('.').casefold()}:{profile.port}"
@@ -577,7 +631,7 @@ def session_loop(
         run_sanity_checks(profile, initial_banner, args.accept_host_change, args.yes)
         if character is not None:
             key = character_secret_key(profile, character)
-            if Dpapi.available():
+            if SecretStore.available():
                 character_password = SecretStore().get_password(key)
             if character_password is None:
                 character_password = getpass.getpass(f"Password for {character} on {profile.host}: ")
@@ -592,8 +646,8 @@ def session_loop(
         if character is not None:
             if character not in profile.characters:
                 profile.characters.append(character)
-            if Dpapi.available():
-                # Persist a reversible Windows-user-bound encrypted secret.
+            if SecretStore.available():
+                # Persist via Windows DPAPI or the owner-only Unix Fernet vault.
                 SecretStore().set_password(character_secret_key(profile, character), character_password)
         if on_connected is not None:
             on_connected(profile)
@@ -601,43 +655,92 @@ def session_loop(
         transport.close()
         raise
 
+    if isinstance(transport, SocketTransport):
+        print("Connected via verified TLS" if getattr(transport, "protocol", None) == "tls"
+              else "Connected via plaintext Telnet", flush=True)
+    print("Connected; preparing terminal ...", flush=True)
     # This initialization occurs after socket/proxy creation: it must be
     # transactional, otherwise a Transcript/MudUi/Thread error leaks transport.
     try:
         transcript = Transcript(profile)
         ui = MudUi(profile, no_alt_screen=args.no_alt_screen)
+        ui.character = character
         controller = SessionController(
             profile, transport, codec, transcript, ui, password,
             private_peer_required=private_peer_required,
         )
         if character is not None:
             controller.character_login = (character, character_password)
+            controller.trigger_ready = False
+        controller.triggers = TriggerEngine(profile, character)
+        ui.triggers = controller.triggers
+        controller.machines = MachineBridge()
+        ui.machines = controller.machines
+        controller.scheduler = ActionScheduler()
+        ui.scheduler = controller.scheduler
+        controller.triggers.scheduler = controller.scheduler
+        controller.machines.scheduler = controller.scheduler
+        journal = PuppetJournal(character) if character is not None else None
+        if journal is not None:
+            controller.triggers.journal = journal
+            transcript.observers.append(journal.record)
+        try:
+            controller.machines.attach(journal=journal, character=character, profile=profile)
+        except (OSError, ValueError) as exc:
+            # A damaged machine ledger must never enable memory-only fallback,
+            # but manual MUD gameplay and the Puppet/watch tools remain usable.
+            controller.machines.persistence_fault = str(exc)
+            ui.set_status(f"Machine automation disabled: {exc}")
         stop = threading.Event()
-        receiver = threading.Thread(
-            target=receiver_loop,
-            args=(stop, transcript, controller),
-            daemon=True,
-        )
+        receiver_errors: list[Exception] = []
+
+        def receive() -> None:
+            # An unexpected decoder/observer failure must not leave the main
+            # loop displaying an empty screen with a dead receiver thread.
+            try:
+                receiver_loop(stop, transcript, controller)
+            except Exception as exc:
+                receiver_errors.append(exc)
+            finally:
+                stop.set()
+
+        receiver = threading.Thread(target=receive, daemon=True)
     except BaseException:
+        if "controller" in locals() and controller.machines is not None:
+            controller.machines.close()
         transport.close()
         raise
     reader: KeyReader | None = None
 
     try:
         reader = KeyReader()
+        if not initial_banner and not ui.status_message:
+            ui.set_status("Waiting for server output ...")
         ui.start()
-        if isinstance(transport, SocketTransport):
+        if initial_banner and isinstance(transport, SocketTransport):
             ui.set_status("Connected via verified TLS" if getattr(transport, "protocol", None) == "tls"
                           else "Connected via plaintext Telnet")
         if initial_banner:
             controller.mark_server_output()
-            transcript.write("recv", initial_banner)
+            recorded = transcript.write("recv", initial_banner)
             ui.append_output(initial_banner)
             controller.observe_output(initial_banner)
+            if controller.triggers is not None and controller.trigger_ready:
+                controller.triggers.feed(initial_banner)
+            if controller.machines is not None and controller.trigger_ready:
+                controller.machines.feed(
+                    initial_banner, cursor=recorded.get("seq") if recorded is not None else None)
         receiver.start()
         if character is not None:
             controller.start_login_worker()
         while not stop.is_set():
+            if controller.puppet is not None:
+                controller.puppet.prepare()
+            if controller.triggers is not None:
+                controller.triggers.prepare()
+            if controller.machines is not None:
+                controller.machines.poll_timers(controller)
+            controller.scheduler.drain(controller, max_steps=4)
             controller.maybe_send_keepalive()
             key = reader.read_key(timeout=0.1)
             if key is None:
@@ -703,7 +806,7 @@ def session_loop(
                 ui.set_status(
                     "Keys: TAB switch buffer, CTRL+LEFT/RIGHT move words, CTRL+K delete to end, "
                     "UP/DOWN scroll, CTRL+UP/DOWN history, CTRL+N newline, CTRL+V paste, "
-                    "/save FILE, /load [FILE], CTRL+] quit"
+                    "//help, //save FILE, //load [FILE], CTRL+] quit"
                 )
             elif key.name == "newline":
                 if ui.secret_entry:
@@ -743,5 +846,7 @@ def session_loop(
                 ui.close()
         if transcript.path:
             print(f"Log: {transcript.path}")
+    if receiver_errors:
+        raise RuntimeError("MUD receiver stopped unexpectedly") from receiver_errors[0]
 
 
