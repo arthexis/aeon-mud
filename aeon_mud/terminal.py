@@ -212,9 +212,22 @@ def parse_watch_arguments(argument: str) -> tuple[str, str]:
     return pattern, color
 
 
+def unique_watch_rules(rules: list[WatchRule]) -> list[WatchRule]:
+    """Keep the latest complete registration for each exact pattern.
+
+    Match identity is the parsed pattern, not its color, flags, or actions.
+    Keeping the order of the last occurrence preserves highlight precedence.
+    """
+    by_pattern: dict[str, WatchRule] = {}
+    for rule in rules:
+        by_pattern.pop(rule.pattern, None)
+        by_pattern[rule.pattern] = rule
+    return list(by_pattern.values())
+
+
 def watch_rules_to_data(rules: list[WatchRule]) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
-    for rule in rules:
+    for rule in unique_watch_rules(rules):
         item: dict[str, Any] = {"pattern": rule.pattern, "color": rule.color}
         if rule.search:
             item["search"] = True
@@ -228,7 +241,7 @@ def watch_rules_to_data(rules: list[WatchRule]) -> list[dict[str, Any]]:
             item["lcd"] = rule.lcd
         if rule.remote is not None:
             item["remote"] = rule.remote
-        if rule.sound or rule.lcd or rule.email or rule.remote:
+        if rule.sound or rule.lcd or rule.email or rule.remote or rule.cooldown != DEFAULT_COOLDOWN:
             item["cooldown"] = rule.cooldown
         result.append(item)
     return result
@@ -259,7 +272,7 @@ def watch_rules_from_data(data: Any) -> list[WatchRule]:
         email = item.get("email", False)
         rules.append(make_watch_rule(pattern, color, sound=sound, lcd=lcd, cooldown=cooldown,
                                      search=search, use_regex=use_regex, email=email, remote=item.get("remote")))
-    return rules
+    return unique_watch_rules(rules)
 
 
 def truncate_plain(text: str, width: int) -> str:
@@ -620,8 +633,7 @@ class MudUi:
         rule = make_watch_rule(pattern, color, sound=sound, lcd=lcd, cooldown=cooldown,
                                search=search, use_regex=use_regex, email=email, remote=remote)
         with self.lock:
-            self.watch_rules = [existing for existing in self.watch_rules if existing.pattern != rule.pattern]
-            self.watch_rules.append(rule)
+            self.watch_rules = unique_watch_rules([*self.watch_rules, rule])
             self._invalidate_display_cache()
             self.render()
         return rule
@@ -648,7 +660,7 @@ class MudUi:
 
     def replace_watches(self, rules: list[WatchRule]) -> None:
         with self.lock:
-            self.watch_rules = list(rules)
+            self.watch_rules = unique_watch_rules(rules)
             self._invalidate_display_cache()
             self.render()
 

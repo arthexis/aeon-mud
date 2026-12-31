@@ -521,8 +521,7 @@ def command_self_test(_args: argparse.Namespace) -> None:
                     self, pattern: str, color: str, **actions: Any,
                 ) -> WatchRule:
                     rule = make_watch_rule(pattern, color, **actions)
-                    self.watch_rules = [existing for existing in self.watch_rules if existing.pattern != rule.pattern]
-                    self.watch_rules.append(rule)
+                    self.watch_rules = unique_watch_rules([*self.watch_rules, rule])
                     return rule
 
                 def remove_watch(self, pattern: str) -> int:
@@ -537,7 +536,7 @@ def command_self_test(_args: argparse.Namespace) -> None:
                     return removed
 
                 def replace_watches(self, rules: list[WatchRule]) -> None:
-                    self.watch_rules = list(rules)
+                    self.watch_rules = unique_watch_rules(rules)
 
                 def set_watches_enabled(self, enabled: bool) -> None:
                     self.watches_enabled = enabled

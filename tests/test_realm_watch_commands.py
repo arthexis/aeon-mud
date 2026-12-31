@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 from aeon_mud.profiles import Profile
 from aeon_mud.realm_watches import load_realm_watches, realm_key, save_realm_watches
 from aeon_mud.terminal import make_watch_rule, apply_watch_rules, parse_watch_arguments, MudUi
-from aeon_mud.commands import send_composed_input
+from aeon_mud.commands import send_composed_input, repeat_last_command, handle_paste
+from aeon_mud.input import Key
 
 
 class RealmWatchTests(unittest.TestCase):
@@ -60,6 +61,82 @@ class RealmWatchTests(unittest.TestCase):
                 controller.send_line.assert_called_once_with("look", secret=False, remember=True)
                 self.assertTrue(send_composed_input("/look", False, transcript, ui, controller))
                 self.assertEqual(controller.send_line.call_args.args[0], "/look")
+
+
+    def test_local_history_recall_persistence_and_repeat_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("aeon_mud.profiles.history_path", return_value=Path(directory) / "history.json"), \
+             patch("aeon_mud.realm_watches.realm_watch_path", return_value=Path(directory) / "watch.json"):
+            profile = Profile("hero", "example.com", 4000)
+            ui = MudUi(profile)
+            self.addCleanup(ui.close)
+            transcript, controller = Mock(), Mock()
+            controller.profile = profile
+            def send(line, *, secret, remember):
+                if remember and not secret:
+                    ui.remember(line)
+            controller.send_line.side_effect = send
+            send_composed_input("look", False, transcript, ui, controller)
+            local = '//watch "dragon attacks" --color cyan'
+            send_composed_input(local, False, transcript, ui, controller)
+            send_composed_input("//help\n//puppet --help", False, transcript, ui, controller)
+            send_composed_input("//puppet --help", False, transcript, ui, controller)
+            expected = ["look", local, "//help", "//puppet --help"]
+            self.assertEqual(ui.history, expected)
+            ui.replace_input("unfinished")
+            ui.history_prev()
+            self.assertEqual(ui.input_buffer, "//puppet --help")
+            ui.history_prev()
+            self.assertEqual(ui.input_buffer, "//help")
+            ui.history_prev()
+            self.assertEqual(ui.input_buffer, local)
+            ui.history_next()
+            ui.history_next()
+            ui.history_next()
+            self.assertEqual(ui.input_buffer, "unfinished")
+            fresh = MudUi(profile)
+            try:
+                self.assertEqual(fresh.history, expected)
+            finally:
+                fresh.close()
+            # F3 must route the recalled local command locally, not transmit it.
+            controller.send_line.reset_mock()
+            repeat_last_command(transcript, ui, controller)
+            controller.send_line.assert_not_called()
+            self.assertEqual(ui.history, expected)
+            send_composed_input("//pretend-secret", True, transcript, ui, controller)
+            controller.send_line.assert_called_once_with("//pretend-secret", secret=True, remember=False)
+            self.assertEqual(ui.history, expected)
+            ui.set_secret_entry(True)
+            controller.send_line.reset_mock()
+            repeat_last_command(transcript, ui, controller)
+            controller.send_line.assert_not_called()
+            ui.set_secret_entry(False)
+            send_composed_input("north", False, transcript, ui, controller)
+            controller.send_line.reset_mock()
+            repeat_last_command(transcript, ui, controller)
+            controller.send_line.assert_called_once_with("north", secret=False, remember=False)
+            self.assertEqual(ui.history, expected + ["north"])
+
+    def test_confirmed_paste_records_local_commands_but_cancel_does_not(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("aeon_mud.profiles.history_path", return_value=Path(directory) / "history.json"), \
+             patch("aeon_mud.realm_watches.realm_watch_path", return_value=Path(directory) / "watch.json"):
+            profile = Profile("hero", "example.com", 4000, paste_line_delay=0)
+            ui = MudUi(profile)
+            self.addCleanup(ui.close)
+            controller = Mock()
+            controller.profile = profile
+            reader = Mock()
+            with patch("aeon_mud.commands.get_clipboard_text", return_value="//help\n//watch list\n"), \
+                 patch("aeon_mud.commands.KeyReader", return_value=reader):
+                reader.read_key.return_value = Key("char", "n")
+                handle_paste(ui, controller)
+                self.assertEqual(ui.history, [])
+                reader.read_key.return_value = Key("char", "y")
+                handle_paste(ui, controller)
+                self.assertEqual(ui.history, ["//help", "//watch list"])
+                controller.send_line.assert_not_called()
 
 
 if __name__ == "__main__":

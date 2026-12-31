@@ -793,13 +793,7 @@ def session_loop(
             elif key.name == "f2":
                 ui.set_status(f"Log: {transcript.path or 'off'}")
             elif key.name == "f3":
-                if ui.history:
-                    try:
-                        controller.send_line(ui.history[-1], secret=False, remember=False)
-                    except OSError as exc:
-                        ui.set_status(f"Repeat skipped while reconnecting: {exc}")
-                    else:
-                        ui.set_status("Repeated last command")
+                repeat_last_command(transcript, ui, controller)
             elif key.name == "f4":
                 ui.bottom()
             elif key.name == "f5":

@@ -379,7 +379,7 @@ clears **only the active composer**; the other draft stays untouched.
 - `Ctrl+W`: delete the preceding word
 - `Up` / `Down`: scroll output
 - `PageUp` / `PageDown`: scroll by page
-- `Ctrl+Up` / `Ctrl+Down`: command history
+- `Ctrl+Up` / `Ctrl+Down`: command history, including submitted local `//` commands (never secret entry)
 - `Ctrl+N`: insert a newline in the wrapped input composer
 - `Ctrl+V`: guarded paste into the active composer (multi-line confirmation retained)
 - `//log [file]`: start logging to `output.log` or to the named file
@@ -389,7 +389,7 @@ clears **only the active composer**; the other draft stays untouched.
 - `//save file` / `//load [file]`: save and restore session profile settings
 - `Ctrl+]`: quit
 - `F2`: show log path
-- `F3`: repeat last command
+- `F3`: repeat last command using its original local or server dispatch; disabled during secret entry
 - `F4`: jump to bottom
 - `F5`: show key help
 
@@ -398,7 +398,7 @@ Logging is opt-in; the client does not write session logs unless `//log` is used
 
 ### Watch events and gway-001 actions
 
-The client produces structured, versioned `mud.watch.matched` events from **complete received server lines**, never from terminal redraws or local `[client]` confirmations. A bounded, asynchronous queue (128 pending events) isolates the MUD reader from external notification playback; drops are counted and recent delivery receipts are kept in memory. Each rule is scoped to the normalized realm host and port, saved to `realm_watches.json` and included in `//save` session profiles. Watches without actions continue to highlight exactly as before.
+The client produces structured, versioned `mud.watch.matched` events from **complete received server lines**, never from terminal redraws or local `[client]` confirmations. A bounded, asynchronous queue (128 pending events) isolates the MUD reader from external notification playback; drops are counted and recent delivery receipts are kept in memory. Each rule is scoped to the normalized realm host and port, saved to `realm_watches.json` and included in `//save` session profiles. Watches without actions continue to highlight exactly as before. Re-registering the exact same parsed pattern in a realm replaces its complete options (including color, matching mode, cooldown and actions), rather than adding another rule. Omitted options revert to their defaults. Exact pattern identity is case-sensitive; different patterns may still overlap. The latest registration retains priority for highlighting. Loading or importing an older list containing the same pattern more than once keeps the last registration.
 
 Examples to enter inside an aeon-mud session:
 

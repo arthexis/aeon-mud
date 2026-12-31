@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from aeon_mud import commands, profiles, terminal, watch_events
+from aeon_mud import commands, profiles, realm_watches, terminal, watch_events
 from support import make_profile
 
 
@@ -65,6 +65,66 @@ class WatchEventTests(unittest.TestCase):
                      "x --cooldown -3", "x --lcd", "x --bad flag"):
             with self.subTest(item=item), self.assertRaises(ValueError):
                 commands.parse_watch_with_actions(item)
+
+    def test_exact_watch_registration_replaces_all_options_and_persists(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            realm_watches, "realm_watch_path", return_value=Path(tmp) / "realm_watches.json"
+        ), mock.patch.object(terminal.HistoryStore, "list_for", return_value=[]):
+            profile = self.profile()
+            ui = terminal.MudUi(profile)
+            self.addCleanup(ui.close)
+            dispatched = []
+            ui.watch_bus.close()
+            ui.watch_bus = watch_events.WatchEventBus(executor=dispatched.append)
+            transcript = mock.Mock()
+            commands.handle_watch_command(
+                '//watch "dragon" --color red --re --search --sound old --lcd OLD --email --cooldown 10',
+                transcript, ui,
+            )
+            commands.handle_watch_command('//watch "Dragon" --color cyan', transcript, ui)
+            commands.handle_watch_command('//watch "dragon" --sound new --cooldown 0', transcript, ui)
+            self.assertEqual(ui.status_message, "Updated watch dragon as yellow sound=new")
+            self.assertEqual([rule.pattern for rule in ui.watch_rules], ["Dragon", "dragon"])
+            expected = [{"pattern": "Dragon", "color": "cyan"},
+                        {"pattern": "dragon", "color": "yellow", "sound": "new", "cooldown": 0.0}]
+            self.assertEqual(realm_watches.load_realm_watches(profile), (expected, True))
+            # An invalid update leaves the current registration and saved data intact.
+            commands.handle_watch_command('//watch "dragon" --color invalid', transcript, ui)
+            self.assertTrue(ui.status_message.startswith("Watch error:"))
+            self.assertEqual(terminal.watch_rules_to_data(ui.watch_rules), expected)
+            self.assertEqual(realm_watches.load_realm_watches(profile), (expected, True))
+            self.assertEqual(dispatched, [])  # Local registration never replays notifications.
+            ui.append_output("A dragon appears\n")
+            ui.append_output("dragon appears\n")
+            ui.watch_bus.pending.join()
+            self.assertEqual(dispatched, [watch_events.sound_argv("new")])
+            self.assertEqual(len(ui.watch_bus.receipts), 1)
+            fresh = terminal.MudUi(profile)
+            try:
+                self.assertEqual(terminal.watch_rules_to_data(fresh.watch_rules), expected)
+            finally:
+                fresh.close()
+
+    def test_legacy_duplicate_watches_keep_last_options_and_precedence(self):
+        legacy = [
+            {"pattern": "dragon", "color": "red", "sound": "old", "cooldown": 0},
+            {"pattern": "dragon attacks", "color": "cyan"},
+            {"pattern": "dragon", "color": "yellow", "sound": "new", "cooldown": 0},
+        ]
+        rules = terminal.watch_rules_from_data(legacy)
+        self.assertEqual(terminal.watch_rules_to_data(rules), legacy[1:])
+        self.assertTrue(terminal.apply_watch_rules("dragon attacks", rules).startswith("\x1b[33m"))
+        dispatched = []
+        bus = watch_events.WatchEventBus(executor=dispatched.append)
+        self.addCleanup(bus.close)
+        bus.feed("dragon appears\n", tuple(rules), self.profile())
+        bus.pending.join()
+        self.assertEqual(dispatched, [watch_events.sound_argv("new")])
+        self.assertEqual(len(bus.receipts), 1)
+        # A non-default cooldown also persists when optional actions are removed.
+        replacement = terminal.make_watch_rule("dragon", "red", cooldown=19)
+        self.assertEqual(terminal.watch_rules_from_data(
+            terminal.watch_rules_to_data([replacement]))[0].cooldown, 19)
 
     def test_remote_capture_dispatch_and_persistence(self):
         args = commands.parse_watch_with_actions('"You get [item]" --remote "Found [item]"')

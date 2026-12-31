@@ -164,6 +164,17 @@ def get_clipboard_text() -> str | None:
         return None
 
 
+def remember_local_input(ui: MudUi, line: str) -> None:
+    """Store submitted local commands, never unsent drafts or secret entry."""
+    if not line.startswith("//"):
+        return
+    try:
+        ui.remember(line)
+    except (OSError, ValueError):
+        # A history storage failure must not prevent the local operation.
+        ui.set_status("Command history unavailable")
+
+
 def handle_paste(ui: MudUi, controller: SessionController) -> None:
     text = get_clipboard_text()
     if text is None:
@@ -204,6 +215,7 @@ def handle_paste(ui: MudUi, controller: SessionController) -> None:
         to_send = (prefix + line) if first else line
         first = False
         try:
+            remember_local_input(ui, to_send)
             if not handle_local_command(to_send, controller.transcript, ui):
                 controller.send_line(to_send, secret=False, remember=True)
         except OSError as exc:
@@ -345,8 +357,10 @@ def _handle_watch_argument(argument: str, transcript: Transcript, ui: MudUi) -> 
         return True
     try:
         pattern, color, sound, lcd, cooldown, search, use_regex, email, remote = parse_watch_with_actions(argument, include_remote=True)
-        rule = ui.add_watch(pattern, color, sound=sound, lcd=lcd, cooldown=cooldown,
-                            search=search, use_regex=use_regex, email=email, remote=remote)
+        with ui.lock:
+            replacing = any(existing.pattern == strip_outer_quotes(pattern) for existing in ui.watch_rules)
+            rule = ui.add_watch(pattern, color, sound=sound, lcd=lcd, cooldown=cooldown,
+                                search=search, use_regex=use_regex, email=email, remote=remote)
         ui.set_watches_enabled(True)
         persist_watches(transcript, ui)
     except ValueError as exc:
@@ -358,7 +372,8 @@ def _handle_watch_argument(argument: str, transcript: Transcript, ui: MudUi) -> 
         details += (" --re" if rule.use_regex else "")
         details += (f" --email {rule.email}" if isinstance(rule.email, str) else " --email" if rule.email else "")
         details += (f" --remote {shlex.quote(rule.remote)}" if rule.remote else "")
-        confirm_local_command(transcript, ui, f"Watching {rule.pattern} as {rule.color}{details}")
+        action = "Updated watch" if replacing else "Watching"
+        confirm_local_command(transcript, ui, f"{action} {rule.pattern} as {rule.color}{details}")
     return True
 
 
@@ -564,6 +579,7 @@ def send_composed_input(
     lines = split_composed_input(text)
     sent = 0
     for index, line in enumerate(lines):
+        remember_local_input(ui, line)
         if line == "//puppet" or line.startswith("//puppet "):
             action = line[len("//puppet"):].strip().lower()
             if action == "--help":
@@ -617,3 +633,19 @@ def send_composed_input(
     return True
 
 
+
+
+def repeat_last_command(transcript: Transcript, ui: MudUi, controller: SessionController) -> None:
+    """Repeat history without leaking a local command to the MUD server."""
+    if ui.secret_entry or not ui.history:
+        return
+    line = ui.history[-1]
+    if line.startswith("//"):
+        send_composed_input(line, False, transcript, ui, controller)
+        return
+    try:
+        controller.send_line(line, secret=False, remember=False)
+    except OSError as exc:
+        ui.set_status(f"Repeat skipped while reconnecting: {exc}")
+    else:
+        ui.set_status("Repeated last command")

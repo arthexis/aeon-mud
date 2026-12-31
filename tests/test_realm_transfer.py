@@ -53,6 +53,18 @@ class RealmTransferTests(unittest.TestCase):
         self.assertTrue(restored[0].email)
         self.assertEqual(restored[0].sound, "github.notice")
 
+    def test_legacy_duplicates_are_normalized_during_export_and_import(self):
+        rules = [{"pattern": "hi", "color": "red", "email": True},
+                 {"pattern": "hi", "color": "cyan", "search": True}]
+        self._write_local({"a.example:4000": {"enabled": True, "watch_rules": rules}})
+        realm_transfer.export_realms(self.export)
+        data = json.loads(self.export.read_text())
+        self.assertEqual(data["realms"]["a.example:4000"]["watch_rules"], rules[1:])
+        data["realms"]["a.example:4000"]["watch_rules"] = rules
+        self.export.write_text(json.dumps(data))
+        realm_transfer.import_realms(self.export)
+        self.assertEqual(self._load_local()["a.example:4000"]["watch_rules"], rules[1:])
+
     def test_merge_replace_and_single_realm_export(self):
         self._write_local({
             "a.example:4000": {"enabled": True, "watch_rules": []},
