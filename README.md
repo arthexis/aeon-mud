@@ -398,7 +398,7 @@ Logging is opt-in; the client does not write session logs unless `//log` is used
 
 ### Watch events and gway-001 actions
 
-The client produces structured, versioned `mud.watch.matched` events from **complete received server lines**, never from terminal redraws or local `[client]` confirmations. A bounded, asynchronous queue (128 pending events) isolates the MUD reader from external notification playback; drops are counted and recent delivery receipts are kept in memory. Each rule is scoped to the normalized realm host and port, saved to `realm_watches.json` and included in `//save` session profiles. Watches without actions continue to highlight exactly as before.
+The client produces structured, versioned `mud.watch.matched` events from **complete received server lines**, never from terminal redraws or local `[client]` confirmations. A bounded, asynchronous queue (128 pending events) isolates the MUD reader from external notification playback; drops are counted and recent delivery receipts are kept in memory. Each rule is scoped to the normalized realm host and port, saved to `realm_watches.json` and included in `//save` session profiles. Watches without actions continue to highlight exactly as before. Re-registering the exact same parsed pattern in a realm replaces its complete options (including color, matching mode, cooldown and actions), rather than adding another rule. Omitted options revert to their defaults. Exact pattern identity is case-sensitive; different patterns may still overlap. The latest registration retains priority for highlighting. Loading or importing an older list containing the same pattern more than once keeps the last registration.
 
 Examples to enter inside an aeon-mud session:
 

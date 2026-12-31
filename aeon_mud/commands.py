@@ -345,8 +345,10 @@ def _handle_watch_argument(argument: str, transcript: Transcript, ui: MudUi) -> 
         return True
     try:
         pattern, color, sound, lcd, cooldown, search, use_regex, email, remote = parse_watch_with_actions(argument, include_remote=True)
-        rule = ui.add_watch(pattern, color, sound=sound, lcd=lcd, cooldown=cooldown,
-                            search=search, use_regex=use_regex, email=email, remote=remote)
+        with ui.lock:
+            replacing = any(existing.pattern == strip_outer_quotes(pattern) for existing in ui.watch_rules)
+            rule = ui.add_watch(pattern, color, sound=sound, lcd=lcd, cooldown=cooldown,
+                                search=search, use_regex=use_regex, email=email, remote=remote)
         ui.set_watches_enabled(True)
         persist_watches(transcript, ui)
     except ValueError as exc:
@@ -358,7 +360,8 @@ def _handle_watch_argument(argument: str, transcript: Transcript, ui: MudUi) -> 
         details += (" --re" if rule.use_regex else "")
         details += (f" --email {rule.email}" if isinstance(rule.email, str) else " --email" if rule.email else "")
         details += (f" --remote {shlex.quote(rule.remote)}" if rule.remote else "")
-        confirm_local_command(transcript, ui, f"Watching {rule.pattern} as {rule.color}{details}")
+        action = "Updated watch" if replacing else "Watching"
+        confirm_local_command(transcript, ui, f"{action} {rule.pattern} as {rule.color}{details}")
     return True
 
 
