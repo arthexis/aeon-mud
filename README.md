@@ -379,7 +379,7 @@ clears **only the active composer**; the other draft stays untouched.
 - `Ctrl+W`: delete the preceding word
 - `Up` / `Down`: scroll output
 - `PageUp` / `PageDown`: scroll by page
-- `Ctrl+Up` / `Ctrl+Down`: command history
+- `Ctrl+Up` / `Ctrl+Down`: command history, including submitted local `//` commands (never secret entry)
 - `Ctrl+N`: insert a newline in the wrapped input composer
 - `Ctrl+V`: guarded paste into the active composer (multi-line confirmation retained)
 - `//log [file]`: start logging to `output.log` or to the named file
@@ -389,7 +389,7 @@ clears **only the active composer**; the other draft stays untouched.
 - `//save file` / `//load [file]`: save and restore session profile settings
 - `Ctrl+]`: quit
 - `F2`: show log path
-- `F3`: repeat last command
+- `F3`: repeat last command using its original local or server dispatch; disabled during secret entry
 - `F4`: jump to bottom
 - `F5`: show key help
 
